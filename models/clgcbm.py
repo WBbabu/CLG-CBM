@@ -3,6 +3,7 @@ import sys
 import math
 import logging
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 from tqdm import tqdm
 import random
 import torch
@@ -21,11 +22,80 @@ from utils.data_manager import FeatureDataset
 
 import time
 from utils.data_manager import DataManager
+
+
+def _pa_integer(value, name, minimum):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}")
+    return int(value)
+
+
+def _unit_rows(rows):
+    norms = np.linalg.norm(rows, axis=1, keepdims=True)
+    if not np.isfinite(norms).all() or (norms == 0).any():
+        raise ValueError("undefined cosine for zero or non-finite vector")
+    return rows / norms
+
+
+def _spherical_run(samples, directions, k, rng, max_iter, tol, empty_counts):
+    # On the unit sphere, squared Euclidean distance is 2 * (1 - cosine).
+    chosen = [rng.integers(len(samples))]
+    nearest = np.full(len(samples), np.inf)
+    while len(chosen) < k:
+        distance = np.square(directions - directions[chosen[-1]]).sum(axis=1)
+        nearest = np.minimum(nearest, distance)
+        nearest[chosen] = 0
+        if nearest.sum() == 0:
+            raise ValueError("fewer distinct input directions than K")
+        chosen.append(rng.choice(len(samples), p=nearest / nearest.sum()))
+    centers = directions[chosen]
+    previous = None
+    stop = "max_iter"
+    for iteration in range(1, max_iter + 1):
+        labels = (directions @ centers.T).argmax(axis=1)
+        counts = np.bincount(labels, minlength=k)
+        empty = np.flatnonzero(counts == 0)
+        empty_counts[0] += len(empty)
+        for target in empty:
+            donor = counts.argmax()
+            if counts[donor] < 2:
+                raise ValueError("no eligible donor for empty cluster")
+            members = np.flatnonzero(labels == donor)
+            moved = members[(directions[members] @ centers[donor]).argmin()]
+            labels[moved] = target
+            counts[donor] -= 1
+            counts[target] += 1
+            centers[donor] = _unit_rows(samples[labels == donor].mean(axis=0, keepdims=True))[0]
+            centers[target] = directions[moved]
+            empty_counts[1] += 1
+
+        means = np.stack([samples[labels == j].mean(axis=0) for j in range(k)])
+        updated = _unit_rows(means)
+        stable = np.array_equal(labels, previous)
+        shift = (1 - (centers * updated).sum(axis=1)).max()
+        if stable or (not len(empty) and shift <= tol):
+            stop = "labels_stable" if stable else "center_tolerance"
+            if stable and len(empty):
+                stop = "labels_stable_after_repair"
+            break
+        previous, centers = labels, updated
+    return means, labels, iteration, stop
+
+
 class Player(BaseLearner):
     # for validation only
     def __init__(self, args):
         super().__init__(args)
         self.args = args
+        self.pa_num_prototypes = _pa_integer(args.get("pa_num_prototypes", 1), "pa_num_prototypes", 1)
+        self.local_protos = {}
+        if self.pa_num_prototypes > 1:
+            self.pa_seed = _pa_integer(args.get("pa_kmeans_seed", args["seed"]), "pa_kmeans_seed", 0)
+            self.pa_n_init = _pa_integer(args.get("pa_kmeans_n_init", 10), "pa_kmeans_n_init", 1)
+            self.pa_max_iter = _pa_integer(args.get("pa_kmeans_max_iter", 100), "pa_kmeans_max_iter", 1)
+            self.pa_tol = float(args.get("pa_kmeans_tol", 1e-4))
+            if not np.isfinite(self.pa_tol) or self.pa_tol < 0:
+                raise ValueError("pa_kmeans_tol must be finite and nonnegative")
         self._network = PrototypicalNet(args,pretrained=False,device=self._device)
         self._network = self._network.to(self._device)
         self._old_network = None
@@ -361,9 +431,71 @@ class Player(BaseLearner):
         vec = vec + mean
         return vec
     
+    def _cluster_local_protos(self, class_idx, vectors):
+        k = self.pa_num_prototypes
+        context = f"PA class={class_idx} K={k}"
+        if (vectors.ndim != 2 or len(vectors) < k or not vectors.shape[1]
+                or not np.issubdtype(vectors.dtype, np.floating)):
+            raise ValueError(f"{context}: invalid feature shape {vectors.shape} or dtype {vectors.dtype}")
+        samples = vectors.astype(np.float64, copy=False)
+        try:
+            directions = _unit_rows(samples)
+        except ValueError as exc:
+            raise ValueError(f"{context}: {exc}") from exc
+        best = None
+        best_score = -np.inf
+        totals = np.zeros(2, dtype=int)
+        for run in range(self.pa_n_init):
+            rng = np.random.default_rng(np.random.SeedSequence([self.pa_seed, class_idx, run]))
+            empty_counts = np.zeros(2, dtype=int)
+            try:
+                means, labels, iterations, stop = _spherical_run(
+                    samples, directions, k, rng, self.pa_max_iter, self.pa_tol, empty_counts)
+                protos = means.astype(vectors.dtype)
+                stored = _unit_rows(protos.astype(np.float64))
+                if len(np.unique(stored, axis=0)) != k:
+                    raise ValueError("duplicate stored prototype directions")
+                score = float((directions * stored[labels]).sum())
+                if not np.isfinite(score):
+                    raise ValueError("non-finite cosine objective")
+            except ValueError as exc:
+                logging.warning("%s run=%d failed: %s", context, run, exc)
+                continue
+            finally:
+                totals += empty_counts
+            if score > best_score:
+                best_score = score
+                best = protos, labels, run, iterations, stop, empty_counts
+        if best is None:
+            raise ValueError(f"{context}: all {self.pa_n_init} initializations failed; empty/repairs={totals}")
+        protos, labels, run, iterations, stop, empty_counts = best
+        counts = np.bincount(labels, minlength=k)
+        selected_directions = _unit_rows(protos.astype(np.float64))
+        similarities = selected_directions @ selected_directions.T
+        max_offdiag_cos = similarities[np.triu_indices(k, k=1)].max()
+        logging.info("%s run=%d counts=%s fractions=%s empty/repairs=%s all_runs_empty/repairs=%s "
+                     "J=%.12g iterations=%d stop=%s max_offdiag_cos=%.12g", context, run, counts,
+                     counts / len(labels), empty_counts, totals, best_score, iterations, stop, max_offdiag_cos)
+        return protos, labels
+
+    def _match_local_protos(self, old_idx, new_idx, old, new):
+        k = self.pa_num_prototypes
+        if old.ndim != 2 or old.shape != new.shape or len(old) != k:
+            message = f"PA old={old_idx} new={new_idx} K={k}: incompatible shapes {old.shape}, {new.shape}"
+            logging.error(message)
+            raise ValueError(message)
+        similarity = _unit_rows(old.astype(np.float64)) @ _unit_rows(new.astype(np.float64)).T
+        rows, cols = linear_sum_assignment(similarity, maximize=True)
+        new_to_old = np.empty(k, dtype=np.intp)
+        new_to_old[cols] = rows
+        logging.info("PA old=%d new=%d K=%d pairs(old,new,cos)=%s", old_idx, new_idx, k,
+                     list(zip(rows.tolist(), cols.tolist(), similarity[rows, cols].tolist())))
+        return new_to_old
+
     def _build_feature_set(self):
         vectors_train = []
         labels_train = []
+        new_protos, assignments = {}, {}
 
         print("constructing pseudo features...")
         for class_idx in range(self._known_classes, self._total_classes):
@@ -372,17 +504,32 @@ class Player(BaseLearner):
             vectors, labels = self.get_image_embeddings(idx_loader)
             vectors_train.append(vectors)
             labels_train.append([class_idx]*len(vectors))
+            if self.pa_num_prototypes > 1:
+                new_protos[class_idx], assignments[class_idx] = self._cluster_local_protos(class_idx, vectors)
 
             
         for class_idx in range(0,self._known_classes):
             new_idx = self._relations[class_idx]
-            vectors_train.append(vectors_train[new_idx-self._known_classes]-self.ori_protos[new_idx].cpu().numpy()+self.ori_protos[class_idx].cpu().numpy())
+            if self.pa_num_prototypes == 1:
+                vectors_train.append(vectors_train[new_idx-self._known_classes]-self.ori_protos[new_idx].cpu().numpy()+self.ori_protos[class_idx].cpu().numpy())
+            else:
+                vectors = vectors_train[new_idx-self._known_classes]
+                old, new = self.local_protos[class_idx], new_protos[new_idx]
+                mapping = self._match_local_protos(class_idx, new_idx, old, new)
+                labels = assignments[new_idx]
+                offsets = vectors - new[labels]
+                pseudo = offsets + old[mapping[labels]].astype(vectors.dtype, copy=False)
+                if not np.isfinite(pseudo).all():
+                    raise ValueError(f"PA old={class_idx} new={new_idx}: non-finite pseudo features")
+                vectors_train.append(pseudo)
+                logging.info("PA old=%d new=%d pseudo_count=%d", class_idx, new_idx, len(pseudo))
             labels_train.append([class_idx]*len(vectors_train[-1])) 
 
         vectors_train = np.concatenate(vectors_train)
         labels_train = np.concatenate(labels_train)
         
         self._feature_trainset = Pesudo_FeatureDataset(vectors_train,labels_train)
+        self.local_protos.update(new_protos)
 
     
     def _compute_loss(self,regularizer,configs):
