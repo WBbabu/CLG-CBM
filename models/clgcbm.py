@@ -22,6 +22,7 @@ from utils.data_manager import FeatureDataset
 
 import time
 from utils.data_manager import DataManager
+from utils.calibration_split import calibration_rows
 
 
 def _pa_integer(value, name, minimum):
@@ -565,8 +566,9 @@ class Player(BaseLearner):
         acc = (torch.sum(predictions == labels) / len(predictions) * 100)
         return acc
     
-    def _eval_cnn(self,loader):
+    def _eval_cnn(self,loader, export=None):
         y_pred, y_true = [], []
+        rows = []
         with torch.no_grad():
             for batch in loader:
                 inputs = batch[1].float().to(self._device)
@@ -576,14 +578,38 @@ class Player(BaseLearner):
                 logits,CSV = self._network.forward_explainer(inputs)
                 
                 predicts = torch.topk(logits, k=self.topk, dim=1, largest=True, sorted=True)[1]  # [bs, topk]
+                if export:
+                    rows.append(calibration_rows(self._known_classes, logits, predicts[:, 0], targets,
+                                loader.dataset.original_ids[batch[0].cpu().numpy()]))
 
                 y_pred.append(predicts.cpu().numpy())
                 y_true.append(targets.cpu().numpy())
         
-        return np.concatenate(y_pred), np.concatenate(y_true)  
-        
+        if export:
+            directory = os.path.join(self.data_manager.calibration_dir,
+                         f"{self.args['init_cls']}-{self.args['increment']}",
+                         f"K{self.pa_num_prototypes}", export)
+            os.makedirs(directory, exist_ok=True)
+            path = os.path.join(directory, f"task-{self._cur_task:02d}.npz")
+            with open(path, "xb") as output:
+                np.savez(output, **{key: np.concatenate([row[key] for row in rows]) for key in rows[0]},
+                     task=self._cur_task, known=self._known_classes, total=self._total_classes,
+                     order=self.data_manager.concept_order, split=self.data_manager.split_hash,
+                     source=export, k=self.pa_num_prototypes, seed=self.args["seed"],
+                     init=self.args["init_cls"], increment=self.args["increment"])
+        return np.concatenate(y_pred), np.concatenate(y_true)
+
     def eval_task(self, save_conf=False):
-        y_pred, y_true = self._eval_cnn(self.test_loader)
+        export = self.data_manager.calibration_dir
+        if export:
+            val = self.data_manager.get_dataset(range(self._total_classes), "validation", "test")
+            generator = torch.Generator().manual_seed(1993)
+            devices = [self._device] if self._device.type == "cuda" else []
+            with torch.random.fork_rng(devices=devices):
+                torch.random.default_generator.manual_seed(1993)
+                loader = DataLoader(val, batch_size=self.args["batch_size"], generator=generator)
+                self._eval_cnn(loader, "validation")
+        y_pred, y_true = self._eval_cnn(self.test_loader, "test" if export else None)
         cnn_accy = self._evaluate(y_pred, y_true)
 
         if hasattr(self, "_class_means"):

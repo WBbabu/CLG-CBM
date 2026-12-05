@@ -7,6 +7,8 @@ from torchvision import transforms
 from utils.data import iCIFAR10, iCIFAR100, iImageNet100,iCUB200,iImageNet_R,iImageNet_A,iPets,iFood101,iFlower102,iCars,iTiny_ImageNet
 from tqdm import tqdm
 import json
+import os
+from utils.calibration_split import cifar_split
 class DataManager(object):
     def __init__(self, dataset_name, shuffle, seed, init_cls, increment):
         self.dataset_name = dataset_name
@@ -37,6 +39,8 @@ class DataManager(object):
             x, y = self._train_data, self._train_targets
         elif source == "test":
             x, y = self._test_data, self._test_targets
+        elif source == "validation" and self.calibration_dir:
+            x, y = self._validation_data, self._validation_targets
         else:
             raise ValueError("Unknown data source {}.".format(source))
 
@@ -75,7 +79,11 @@ class DataManager(object):
         if ret_data:
             return data, targets, DummyDataset(data, targets, trsf, self.use_path, raw=raw)
         else:
-            return DummyDataset(data, targets,trsf, self.use_path, raw=raw)
+            dataset = DummyDataset(data, targets,trsf, self.use_path, raw=raw)
+            if self.calibration_dir and source in ("validation", "test"):
+                ids = np.concatenate([np.flatnonzero(y == idx) for idx in indices])
+                dataset.original_ids = self.validation_ids[ids] if source == "validation" else ids
+            return dataset
 
     def generate_dataset(self,indices,features,targets,m_rate=None,appendent=None,ret_data=False,group_array=None):
         # For level-2 dataset (feature,score in LM4)
@@ -230,6 +238,16 @@ class DataManager(object):
         self.concept_order = order
         self._train_targets = _map_new_class_index(self._train_targets, self._class_order)
         self._test_targets = _map_new_class_index(self._test_targets, self._class_order)
+        self.calibration_dir = os.environ.get("CLG_CALIBRATION_DIR")
+        if self.calibration_dir:
+            if dataset_name != "cifar100" or seed != 1993:
+                raise ValueError("Calibration requires CIFAR-100 experiment seed 1993")
+            train, val, self.split_hash = cifar_split(self.calibration_dir, idata.train_targets)
+            self.validation_ids = val
+            self._validation_data = self._train_data[val]
+            self._validation_targets = self._train_targets[val]
+            self._train_data = self._train_data[train]
+            self._train_targets = self._train_targets[train]
         
         
     def _select(self, x, y, low_range, high_range):
