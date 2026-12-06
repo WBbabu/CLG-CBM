@@ -2,6 +2,7 @@ import os
 import sys
 import math
 import logging
+import json
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from tqdm import tqdm
@@ -22,7 +23,7 @@ from utils.data_manager import FeatureDataset
 
 import time
 from utils.data_manager import DataManager
-from utils.calibration_split import calibration_rows
+from utils.loss_calibration import configured_calibration, prediction_metrics, within_group_errors
 
 
 def _pa_integer(value, name, minimum):
@@ -88,6 +89,9 @@ class Player(BaseLearner):
     def __init__(self, args):
         super().__init__(args)
         self.args = args
+        self.loss_calibration = configured_calibration(self._device)
+        if self.loss_calibration is not None:
+            logging.info("Loss calibration enabled: A=2.0, final epoch for gate and classifier")
         self.pa_num_prototypes = _pa_integer(args.get("pa_num_prototypes", 1), "pa_num_prototypes", 1)
         self.local_protos = {}
         if self.pa_num_prototypes > 1:
@@ -192,7 +196,8 @@ class Player(BaseLearner):
         class_name_embeddings = clip.tokenize([ prompt.format(name) for name in names]).to(self._device)
         
         train_features,train_labels = self.get_image_embeddings(self.train_loader)
-        test_features,test_labels = self.get_image_embeddings(self.test_loader)
+        if self.loss_calibration is None:
+            test_features,test_labels = self.get_image_embeddings(self.test_loader)
         attribute_embeddings = torch.stack(attribute_embeddings).float()
         attribute_embeddings = attribute_embeddings / attribute_embeddings.norm(dim=-1, keepdim=True)
 
@@ -214,8 +219,10 @@ class Player(BaseLearner):
         # Feature dataloader, construct Learnt Embeddings
         train_score_dataset = FeatureDataset(train_features, train_labels)
         train_loader = DataLoader(train_score_dataset, batch_size=self.args['batch_size'],drop_last=False,shuffle=True,num_workers=self.args["num_workers"])
-        test_score_dataset = FeatureDataset(test_features, test_labels) 
-        test_loader = DataLoader(test_score_dataset, batch_size=self.args['batch_size'],drop_last=False, shuffle=False,num_workers=self.args["num_workers"])
+        test_loader = None
+        if self.loss_calibration is None:
+            test_score_dataset = FeatureDataset(test_features, test_labels)
+            test_loader = DataLoader(test_score_dataset, batch_size=self.args['batch_size'],drop_last=False, shuffle=False,num_workers=self.args["num_workers"])
 
         best_model = self._train(self.gateway,train_loader, test_loader,regularizer='mahalanobis',configs=configs)
         
@@ -301,6 +308,8 @@ class Player(BaseLearner):
         self._epoch_num = self.args["epochs"]
         if self.stage: optimizer = torch.optim.Adam(filter(lambda p: p.requires_grad, self._network.parameters()),lr=lr,weight_decay=0.0000)
         else: optimizer = torch.optim.Adam(model.gate.parameters(),lr=lr )
+        if self.stage and self._known_classes and self.loss_calibration is not None:
+            optimizer.add_param_group({"params": self.loss_calibration.parameters()})
         
         scheduler = None
         if self.stage: scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, self.args["milestones"], gamma=0.1, last_epoch=-1)
@@ -335,6 +344,8 @@ class Player(BaseLearner):
                     else: sg_inputs = None
 
                     logits,CSV = model.forward_explainer(inputs)
+                    if self._known_classes and self.loss_calibration is not None:
+                        logits, _ = self.loss_calibration(logits, self._known_classes)
                     
                     loss = loss_function(logits,targets) 
                     
@@ -360,6 +371,12 @@ class Player(BaseLearner):
             train_acc = (correct*100 / total)
             if scheduler: scheduler.step()
             if epoch % self.args["print_freq"] == 0 or epoch == epochs - 1: 
+                if self.loss_calibration is not None:
+                    # The legacy monitoring call switches to eval mode at this point.
+                    model.eval()
+                    logging.info("task=%d stage=%d epoch=%d/%d train_loss=%.6f",
+                                 self._cur_task, self.stage, epoch + 1, epochs, losses / len(train_loader))
+                    continue
                 test_accuracy = self._compute_accuracy(model,test_loader,offset) 
                 if test_accuracy > best_acc: 
                     best_acc = test_accuracy
@@ -372,6 +389,8 @@ class Player(BaseLearner):
                     print("early stop")
                     break
                 last_best_acc = best_acc
+        if self.loss_calibration is not None:
+            return ([model.explainer, model.unity] if self.stage else model.gate), None
         return best_model, best_acc
     
     def _similiarity_loss(self, inputs, bottleneck, csv, sg=None, cpt_targets=None):
@@ -566,9 +585,11 @@ class Player(BaseLearner):
         acc = (torch.sum(predictions == labels) / len(predictions) * 100)
         return acc
     
-    def _eval_cnn(self,loader, export=None):
+    def _eval_cnn(self,loader):
         y_pred, y_true = [], []
-        rows = []
+        calibrator = self.loss_calibration
+        raw_predictions, offsets = [], []
+        rank_errors = np.zeros((2, 2), dtype=np.int64)
         with torch.no_grad():
             for batch in loader:
                 inputs = batch[1].float().to(self._device)
@@ -578,38 +599,35 @@ class Player(BaseLearner):
                 logits,CSV = self._network.forward_explainer(inputs)
                 
                 predicts = torch.topk(logits, k=self.topk, dim=1, largest=True, sorted=True)[1]  # [bs, topk]
-                if export:
-                    rows.append(calibration_rows(self._known_classes, logits, predicts[:, 0], targets,
-                                loader.dataset.original_ids[batch[0].cpu().numpy()]))
-
+                if calibrator is not None:
+                    raw_predictions.append(predicts[:, 0].cpu().numpy())
+                    adjusted, delta = calibrator(logits, self._known_classes)
+                    rank_errors[0] += within_group_errors(logits, targets, self._known_classes)
+                    rank_errors[1] += within_group_errors(adjusted, targets, self._known_classes)
+                    if self._known_classes:
+                        predicts = adjusted.topk(self.topk, dim=1).indices
+                    offsets.append(delta.cpu().numpy())
                 y_pred.append(predicts.cpu().numpy())
                 y_true.append(targets.cpu().numpy())
         
-        if export:
-            directory = os.path.join(self.data_manager.calibration_dir,
-                         f"{self.args['init_cls']}-{self.args['increment']}",
-                         f"K{self.pa_num_prototypes}", export)
-            os.makedirs(directory, exist_ok=True)
-            path = os.path.join(directory, f"task-{self._cur_task:02d}.npz")
-            with open(path, "xb") as output:
-                np.savez(output, **{key: np.concatenate([row[key] for row in rows]) for key in rows[0]},
-                     task=self._cur_task, known=self._known_classes, total=self._total_classes,
-                     order=self.data_manager.concept_order, split=self.data_manager.split_hash,
-                     source=export, k=self.pa_num_prototypes, seed=self.args["seed"],
-                     init=self.args["init_cls"], increment=self.args["increment"])
-        return np.concatenate(y_pred), np.concatenate(y_true)
+        preds, targets = np.concatenate(y_pred), np.concatenate(y_true)
+        if calibrator is not None:
+            delta = np.concatenate(offsets)
+            report = dict(task=self._cur_task, known=self._known_classes, total=self._total_classes,
+                          raw=prediction_metrics(np.concatenate(raw_predictions), targets, self._known_classes),
+                          adjusted=prediction_metrics(preds[:, 0], targets, self._known_classes),
+                          delta=dict(mean=float(delta.mean()), std=float(delta.std()),
+                                     min=float(delta.min()), max=float(delta.max())),
+                          weights=calibrator.weights.detach().cpu().tolist())
+            for key, errors in zip(("raw", "adjusted"), rank_errors.tolist()):
+                report[key]["within_old_rank_errors"], report[key]["within_new_rank_errors"] = errors
+            logging.info("Loss calibration evaluation %s", json.dumps(report, allow_nan=False))
+        return preds, targets
 
     def eval_task(self, save_conf=False):
-        export = self.data_manager.calibration_dir
-        if export:
-            val = self.data_manager.get_dataset(range(self._total_classes), "validation", "test")
-            generator = torch.Generator().manual_seed(1993)
-            devices = [self._device] if self._device.type == "cuda" else []
-            with torch.random.fork_rng(devices=devices):
-                torch.random.default_generator.manual_seed(1993)
-                loader = DataLoader(val, batch_size=self.args["batch_size"], generator=generator)
-                self._eval_cnn(loader, "validation")
-        y_pred, y_true = self._eval_cnn(self.test_loader, "test" if export else None)
+        if self.loss_calibration is not None:
+            self._network.eval()
+        y_pred, y_true = self._eval_cnn(self.test_loader)
         cnn_accy = self._evaluate(y_pred, y_true)
 
         if hasattr(self, "_class_means"):
