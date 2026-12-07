@@ -70,7 +70,7 @@ class CalibrationTest(unittest.TestCase):
         args = dict(dataset="cifar100", shuffle=True, seed=1993, init_cls=5, increment=2,
                     device=[torch.device("cpu")], memory_size=0, pool=1, batch_size=32,
                     num_workers=0, pa_num_prototypes=8, FB_lr_init=.01, FB_lr_inc=.01,
-                    epochs=3, FB_epoch=2, FB_epoch_inc=2, milestones=[], sim=0, sg_num=0,
+                    epochs=3, FB_epoch=2, FB_epoch_inc=4, milestones=[], sim=0, sg_num=0,
                     lr=.01, print_freq=1)
         def dataset(classes, source, mode):
             labels = torch.as_tensor(classes)
@@ -82,14 +82,47 @@ class CalibrationTest(unittest.TestCase):
                 patch.object(clgcbm, "DataManager", return_value=manager):
             p = clgcbm.Player(args)
         layer = p.loss_calibration
-        p._compute_accuracy = MagicMock(side_effect=AssertionError("test checkpoint selection"))
+        actual_accuracy = p._compute_accuracy
+        snapshots = []
+        def controlled_accuracy(model, loader, offset):
+            actual = actual_accuracy(model, loader, offset)
+            _, x, y = loader.dataset.tensors
+            with torch.no_grad():
+                scores, _ = model.forward_explainer(x)
+                if offset:
+                    scores, _ = layer(scores, offset)
+            self.assertAlmostEqual(float(actual), float((scores.argmax(1) == y).float().mean() * 100))
+            snapshots.append((layer.weights.detach().clone(), {
+                k: v.clone() for k, v in model.state_dict().items()
+            }))
+            return [40, 80, 80, 20][len(snapshots) - 1]
+        p._compute_accuracy = controlled_accuracy
         p.building_protos = MagicMock()
         p._compute_relations = MagicMock()
         p._build_feature_set = lambda: setattr(p, "_feature_trainset", dataset(range(p._total_classes), "train", "train"))
         p.cluster = lambda classes, pool: (torch.eye(3), torch.eye(3))
         for task in range(3):
             before = layer.weights.detach().clone()
+            snapshots.clear()
+            first_weights = []
+            def capture(module, inputs):
+                if not first_weights:
+                    first_weights.append(module.weights.detach().clone())
+            hook = layer.register_forward_pre_hook(capture)
             p.incremental_train()
+            hook.remove()
+            self.assertEqual(len(snapshots), 4 if task else 2)
+            if task:
+                self.assertTrue(torch.equal(first_weights[0], before))
+                self.assertTrue(torch.equal(layer.weights, snapshots[1][0]))
+                self.assertFalse(torch.equal(layer.weights, snapshots[2][0]))
+                self.assertFalse(torch.equal(layer.weights, snapshots[-1][0]))
+                self.assertTrue(any(not torch.equal(v, snapshots[2][1][k])
+                                    for k, v in p._network.state_dict().items()))
+            else:
+                self.assertEqual(first_weights, [])
+            for k, v in p._network.state_dict().items():
+                self.assertTrue(torch.equal(v, snapshots[1][1][k]))
             self.assertIs(p.loss_calibration, layer)
             self.assertEqual(torch.equal(before, layer.weights), task == 0)
             if task:
@@ -109,17 +142,66 @@ class CalibrationTest(unittest.TestCase):
             self.assertAlmostEqual(cnn["top1"], round(float((adjusted.topk(5).indices[:, 0] == labels).double().mean() * 100), 2))
             self.assertTrue(torch.equal(trained, layer.weights))
             p.after_task()
-        # Exercise the real concept-stage loop with local targets and a fixed epoch count.
-        p.stage = 0
-        gate = nn.Module()
-        gate.gate = nn.Sequential(nn.Linear(3, 2))
-        gate.forward = MagicMock(side_effect=gate.gate)
-        examples = TensorDataset(torch.eye(3)[:2], torch.arange(2) + p._known_classes)
-        chosen = p._train(gate, DataLoader(examples, batch_size=2), None)
-        self.assertIs(chosen, gate.gate)
-        self.assertEqual(gate.forward.call_count, args["epochs"])
-        self.assertTrue(torch.equal(trained, layer.weights))
-        p._compute_accuracy.assert_not_called()
+
+    def test_periodic_accuracy_uses_joint_calibrated_logits(self):
+        with patch.dict(sys.modules, {"clip": MagicMock(), "utils.inc_net": MagicMock()}):
+            from models.clgcbm import Player
+        p = Player.__new__(Player)
+        p.stage, p._known_classes, p._device = 1, 2, torch.device("cpu")
+        model = nn.Module()
+        model.forward_explainer = lambda x: (x, x)
+        x = torch.tensor([[1., 0., .9, 0.], [2., 0., 1.9, 0.]])
+        loader = DataLoader(TensorDataset(torch.arange(2), x, torch.tensor([2, 2])))
+        p.loss_calibration = None
+        self.assertEqual(p._compute_accuracy(model, loader, 2).item(), 0)
+        p.loss_calibration = LossCalibration()
+        with torch.no_grad():
+            p.loss_calibration.weights[2] = -1
+        self.assertEqual(p._compute_accuracy(model, loader, 2).item(), 100)
+
+    def test_gate_and_task_zero_match_with_switch_off_and_on(self):
+        with patch.dict(sys.modules, {"clip": MagicMock(), "utils.inc_net": MagicMock()}):
+            from models.clgcbm import Player
+        for known in (0, 5):
+            results = []
+            for enabled in (False, True):
+                torch.manual_seed(21)
+                p = Player.__new__(Player)
+                p.args = dict(lr=.02, epochs=6, print_freq=1, FB_lr_init=.01, FB_epoch=3,
+                              sim=0, milestones=[])
+                p._device = torch.device("cpu")
+                p._known_classes, p._cur_task, p.stage = known, int(bool(known)), 0
+                p.loss_calibration = LossCalibration() if enabled else None
+                if enabled:
+                    p.loss_calibration.forward = MagicMock(side_effect=AssertionError("unexpected calibration"))
+                gate = nn.Module()
+                gate.gate = nn.Linear(3, 2, bias=False)
+                with torch.no_grad():
+                    gate.gate.weight.copy_(torch.eye(3)[:2])
+                gate.forward = gate.gate.forward
+                x, labels = torch.eye(3)[:2], torch.arange(2)
+                loader = DataLoader(TensorDataset(x, labels + known), batch_size=2)
+                with self.assertLogs(level="INFO") as logs:
+                    chosen = p._train(gate, loader, loader)
+                self.assertEqual(len(logs.output), 2)
+                self.assertIn("epoch:0,", logs.output[0])
+                self.assertIn("epoch:1,", logs.output[1])
+                self.assertFalse(torch.equal(chosen.weight, gate.gate.weight))
+                observed = [chosen.weight.detach(), gate.gate.weight.detach()]
+                if not known:
+                    p.stage, p._total_classes, p.topk = 1, 2, 2
+                    net = TinyNetwork()
+                    net.update_explainer(1, 2, False)
+                    p._network = net
+                    train = DataLoader(TensorDataset(labels, x, labels), batch_size=2)
+                    net.explainer, net.unity = p._train(net, train, train)
+                    p.test_loader = train
+                    p._evaluate = lambda pred, y: torch.as_tensor(pred)
+                    predictions, _ = p.eval_task()
+                    observed.extend([*net.state_dict().values(), predictions])
+                results.append(observed)
+            for off, on in zip(*results):
+                self.assertTrue(torch.equal(off, on))
 
 
 if __name__ == "__main__":

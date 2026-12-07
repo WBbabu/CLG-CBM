@@ -91,7 +91,7 @@ class Player(BaseLearner):
         self.args = args
         self.loss_calibration = configured_calibration(self._device)
         if self.loss_calibration is not None:
-            logging.info("Loss calibration enabled: A=2.0, final epoch for gate and classifier")
+            logging.info("Loss calibration enabled: A=2.0")
         self.pa_num_prototypes = _pa_integer(args.get("pa_num_prototypes", 1), "pa_num_prototypes", 1)
         self.local_protos = {}
         if self.pa_num_prototypes > 1:
@@ -196,8 +196,7 @@ class Player(BaseLearner):
         class_name_embeddings = clip.tokenize([ prompt.format(name) for name in names]).to(self._device)
         
         train_features,train_labels = self.get_image_embeddings(self.train_loader)
-        if self.loss_calibration is None:
-            test_features,test_labels = self.get_image_embeddings(self.test_loader)
+        test_features,test_labels = self.get_image_embeddings(self.test_loader)
         attribute_embeddings = torch.stack(attribute_embeddings).float()
         attribute_embeddings = attribute_embeddings / attribute_embeddings.norm(dim=-1, keepdim=True)
 
@@ -219,10 +218,8 @@ class Player(BaseLearner):
         # Feature dataloader, construct Learnt Embeddings
         train_score_dataset = FeatureDataset(train_features, train_labels)
         train_loader = DataLoader(train_score_dataset, batch_size=self.args['batch_size'],drop_last=False,shuffle=True,num_workers=self.args["num_workers"])
-        test_loader = None
-        if self.loss_calibration is None:
-            test_score_dataset = FeatureDataset(test_features, test_labels)
-            test_loader = DataLoader(test_score_dataset, batch_size=self.args['batch_size'],drop_last=False, shuffle=False,num_workers=self.args["num_workers"])
+        test_score_dataset = FeatureDataset(test_features, test_labels)
+        test_loader = DataLoader(test_score_dataset, batch_size=self.args['batch_size'],drop_last=False, shuffle=False,num_workers=self.args["num_workers"])
 
         best_model = self._train(self.gateway,train_loader, test_loader,regularizer='mahalanobis',configs=configs)
         
@@ -327,6 +324,7 @@ class Player(BaseLearner):
         random_class_order_list = list(range(self._known_classes))
         random.shuffle(random_class_order_list)
         best_model = model
+        best_calibration = None
         offset = self._known_classes
         start = time.time()
         for epoch in range(epochs):
@@ -371,17 +369,14 @@ class Player(BaseLearner):
             train_acc = (correct*100 / total)
             if scheduler: scheduler.step()
             if epoch % self.args["print_freq"] == 0 or epoch == epochs - 1: 
-                if self.loss_calibration is not None:
-                    # The legacy monitoring call switches to eval mode at this point.
-                    model.eval()
-                    logging.info("task=%d stage=%d epoch=%d/%d train_loss=%.6f",
-                                 self._cur_task, self.stage, epoch + 1, epochs, losses / len(train_loader))
-                    continue
                 test_accuracy = self._compute_accuracy(model,test_loader,offset) 
                 if test_accuracy > best_acc: 
                     best_acc = test_accuracy
                     if self.stage == 0: best_model = copy.deepcopy(model.gate)  
-                    else: best_model = [copy.deepcopy(model.explainer), copy.deepcopy(model.unity)]
+                    else:
+                        best_model = [copy.deepcopy(model.explainer), copy.deepcopy(model.unity)]
+                        if self._known_classes and self.loss_calibration is not None:
+                            best_calibration = copy.deepcopy(self.loss_calibration.state_dict())
                 
                 logging.info('task: %d, epoch:%d, train loss:%.6f,train accuracy: %.5f,test_accuracy:%.5f'  
                              % (self._cur_task, epoch, losses/len(train_loader), train_acc, test_accuracy))
@@ -389,8 +384,8 @@ class Player(BaseLearner):
                     print("early stop")
                     break
                 last_best_acc = best_acc
-        if self.loss_calibration is not None:
-            return ([model.explainer, model.unity] if self.stage else model.gate), None
+        if best_calibration is not None:
+            self.loss_calibration.load_state_dict(best_calibration)
         return best_model, best_acc
     
     def _similiarity_loss(self, inputs, bottleneck, csv, sg=None, cpt_targets=None):
@@ -574,6 +569,8 @@ class Player(BaseLearner):
                 inputs = inputs.float().to(self._device)
                 if self.stage:
                     logits,CSV = model.forward_explainer(inputs)
+                    if self._known_classes and self.loss_calibration is not None:
+                        logits, _ = self.loss_calibration(logits, self._known_classes)
                 else:
                     logits = model.gate(inputs)
                 pred = torch.argmax(logits, dim=-1)
@@ -601,11 +598,13 @@ class Player(BaseLearner):
                 predicts = torch.topk(logits, k=self.topk, dim=1, largest=True, sorted=True)[1]  # [bs, topk]
                 if calibrator is not None:
                     raw_predictions.append(predicts[:, 0].cpu().numpy())
-                    adjusted, delta = calibrator(logits, self._known_classes)
+                    if self._known_classes:
+                        adjusted, delta = calibrator(logits, self._known_classes)
+                        predicts = adjusted.topk(self.topk, dim=1).indices
+                    else:
+                        adjusted, delta = logits, logits.new_zeros(len(logits))
                     rank_errors[0] += within_group_errors(logits, targets, self._known_classes)
                     rank_errors[1] += within_group_errors(adjusted, targets, self._known_classes)
-                    if self._known_classes:
-                        predicts = adjusted.topk(self.topk, dim=1).indices
                     offsets.append(delta.cpu().numpy())
                 y_pred.append(predicts.cpu().numpy())
                 y_true.append(targets.cpu().numpy())
@@ -625,8 +624,6 @@ class Player(BaseLearner):
         return preds, targets
 
     def eval_task(self, save_conf=False):
-        if self.loss_calibration is not None:
-            self._network.eval()
         y_pred, y_true = self._eval_cnn(self.test_loader)
         cnn_accy = self._evaluate(y_pred, y_true)
 
