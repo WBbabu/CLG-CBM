@@ -585,6 +585,7 @@ class Player(BaseLearner):
     def _eval_cnn(self,loader):
         y_pred, y_true = [], []
         calibrator = self.loss_calibration
+        top5_stats = []
         raw_predictions, offsets = [], []
         rank_errors = np.zeros((2, 2), dtype=np.int64)
         with torch.no_grad():
@@ -599,7 +600,11 @@ class Player(BaseLearner):
                 if calibrator is not None:
                     raw_predictions.append(predicts[:, 0].cpu().numpy())
                     if self._known_classes:
-                        adjusted, delta = calibrator(logits, self._known_classes)
+                        if calibrator.r == 5:
+                            adjusted, delta, stats = calibrator(logits, self._known_classes, return_stats=True)
+                            top5_stats.append({k: v.cpu().numpy() for k, v in stats.items() if k != "delta"})
+                        else:
+                            adjusted, delta = calibrator(logits, self._known_classes)
                         predicts = adjusted.topk(self.topk, dim=1).indices
                     else:
                         adjusted, delta = logits, logits.new_zeros(len(logits))
@@ -618,6 +623,9 @@ class Player(BaseLearner):
                           delta=dict(mean=float(delta.mean()), std=float(delta.std()),
                                      min=float(delta.min()), max=float(delta.max())),
                           weights=calibrator.weights.detach().cpu().tolist())
+            if calibrator.r == 5:
+                report["top5"] = calibrator.task_diagnostics(
+                    top5_stats, targets, delta, self._known_classes, self._total_classes)
             for key, errors in zip(("raw", "adjusted"), rank_errors.tolist()):
                 report[key]["within_old_rank_errors"], report[key]["within_new_rank_errors"] = errors
             logging.info("Loss calibration evaluation %s", json.dumps(report, allow_nan=False))
