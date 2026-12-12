@@ -10,13 +10,18 @@ class LossCalibration(nn.Module):
     amplitude = 2.0
     tau = 1.0
 
-    def __init__(self, *, top5=False):
+    def __init__(self, *, top5=False, bidirectional=False):
         super().__init__()
+        if top5 and bidirectional:
+            raise ValueError("Top5 and bidirectional calibration are mutually exclusive")
+        self.bidirectional = bidirectional
         self.r = 5 if top5 else 1
         if top5:
             self.environment = {key: os.environ.get(key) for key in
                                 ("CLG_LOSS_CALIBRATION", "CLG_LOSS_CALIBRATION_TOP5")}
         self.weights = nn.Parameter(torch.zeros(3))
+        if bidirectional:
+            self.theta = nn.Parameter(torch.zeros(2))
 
     def _group_evidence(self, logits):
         m = min(self.r, logits.shape[1])
@@ -29,6 +34,19 @@ class LossCalibration(nn.Module):
         evidence = center[:, 0] + self.tau * (relative.logsumexp(1) - math.log(m))
         return evidence, values
 
+    @staticmethod
+    def _concentration(logits):
+        n = logits.shape[1]
+        if n == 1:
+            return torch.ones_like(logits[:, 0])
+        p_max = logits.softmax(1).amax(1)
+        return (n * p_max - 1) / (n - 1)
+
+    @staticmethod
+    def _shift(logits, known, delta):
+        half = delta[:, None] / 2
+        return torch.cat((logits[:, :known] + half, logits[:, known:] - half), dim=1)
+
     def forward(self, logits, known, *, return_stats=False):
         if known == 0:
             result = (logits, logits.new_zeros(len(logits)))
@@ -37,12 +55,26 @@ class LossCalibration(nn.Module):
         new, new_values = self._group_evidence(logits[:, known:])
         w_old, w_new, bias = self.weights.unbind()
         u = w_old * old + w_new * new + bias
-        delta = self.amplitude * torch.tanh(u)
-        half = delta[:, None] / 2
-        adjusted = torch.cat((logits[:, :known] + half, logits[:, known:] - half), dim=1)
+        if self.bidirectional:
+            # Only the original amax branch sends calibration gradients to the classifier.
+            with torch.no_grad():
+                c_old = self._concentration(logits[:, :known])
+                c_new = self._concentration(logits[:, known:])
+                phi1 = c_old - c_new
+                phi2 = torch.tanh((old - new) / 2) * (1 - (c_old + c_new) / 2)
+            residual = self.theta[0] * phi1 + self.theta[1] * phi2
+            delta = self.amplitude * torch.tanh(u + residual)
+        else:
+            delta = self.amplitude * torch.tanh(u)
+        adjusted = self._shift(logits, known, delta)
         if not return_stats:
             return adjusted, delta
         stats = dict(u=u, delta=delta, S_old=old, S_new=new)
+        if self.bidirectional:
+            delta_v2 = self.amplitude * torch.tanh(u)
+            stats.update(C_old=c_old, C_new=c_new, phi1=phi1, phi2=phi2, r=residual,
+                         delta_v2=delta_v2, v2_logits=self._shift(logits, known, delta_v2))
+            return adjusted, delta, stats
         for group, values, evidence in (("old", old_values, old), ("new", new_values, new)):
             probabilities = (values / self.tau).softmax(1)
             stats[f"C_{group}"] = values[:, 0] - evidence
@@ -92,7 +124,10 @@ def configured_calibration(device):
     top5 = os.environ.get("CLG_LOSS_CALIBRATION_TOP5", "0")
     if top5 not in ("0", "1"):
         raise ValueError("CLG_LOSS_CALIBRATION_TOP5 must be 0 or 1")
-    return LossCalibration(top5=top5 == "1").to(device)
+    bidirectional = os.environ.get("CLG_LOSS_CALIBRATION_BIDIRECTIONAL", "0")
+    if bidirectional not in ("0", "1"):
+        raise ValueError("CLG_LOSS_CALIBRATION_BIDIRECTIONAL must be 0 or 1")
+    return LossCalibration(top5=top5 == "1", bidirectional=bidirectional == "1").to(device)
 
 
 def prediction_metrics(pred, labels, known):

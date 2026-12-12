@@ -92,6 +92,8 @@ class Player(BaseLearner):
         self.loss_calibration = configured_calibration(self._device)
         if self.loss_calibration is not None:
             logging.info("Loss calibration enabled: A=2.0")
+            if self.loss_calibration.bidirectional:
+                logging.info("A'-DRC enabled: amax, detached distribution features, Top5 off")
         self.pa_num_prototypes = _pa_integer(args.get("pa_num_prototypes", 1), "pa_num_prototypes", 1)
         self.local_protos = {}
         if self.pa_num_prototypes > 1:
@@ -585,7 +587,7 @@ class Player(BaseLearner):
     def _eval_cnn(self,loader):
         y_pred, y_true = [], []
         calibrator = self.loss_calibration
-        top5_stats = []
+        top5_stats, drc_batches = [], []
         raw_predictions, offsets = [], []
         rank_errors = np.zeros((2, 2), dtype=np.int64)
         with torch.no_grad():
@@ -600,14 +602,22 @@ class Player(BaseLearner):
                 if calibrator is not None:
                     raw_predictions.append(predicts[:, 0].cpu().numpy())
                     if self._known_classes:
-                        if calibrator.r == 5:
+                        if calibrator.bidirectional or calibrator.r == 5:
                             adjusted, delta, stats = calibrator(logits, self._known_classes, return_stats=True)
-                            top5_stats.append({k: v.cpu().numpy() for k, v in stats.items() if k != "delta"})
+                            fields = {k: v.cpu().numpy() for k, v in stats.items() if k != "delta"}
+                            if calibrator.r == 5:
+                                top5_stats.append(fields)
                         else:
                             adjusted, delta = calibrator(logits, self._known_classes)
                         predicts = adjusted.topk(self.topk, dim=1).indices
                     else:
                         adjusted, delta = logits, logits.new_zeros(len(logits))
+                    if calibrator.bidirectional:
+                        if not self._known_classes:
+                            fields = dict(v2_logits=logits.cpu().numpy(), delta_v2=delta.cpu().numpy())
+                        fields.update(local_indices=batch[0].cpu().numpy(), raw_logits=logits.cpu().numpy(),
+                                      adjusted_logits=adjusted.cpu().numpy())
+                        drc_batches.append(fields)
                     rank_errors[0] += within_group_errors(logits, targets, self._known_classes)
                     rank_errors[1] += within_group_errors(adjusted, targets, self._known_classes)
                     offsets.append(delta.cpu().numpy())
@@ -626,10 +636,52 @@ class Player(BaseLearner):
             if calibrator.r == 5:
                 report["top5"] = calibrator.task_diagnostics(
                     top5_stats, targets, delta, self._known_classes, self._total_classes)
+            if calibrator.bidirectional:
+                report["theta"] = calibrator.theta.detach().cpu().tolist()
+                report["aprime_full_diag"] = self._save_aprime_diagnostics(loader, drc_batches, targets, delta)
             for key, errors in zip(("raw", "adjusted"), rank_errors.tolist()):
                 report[key]["within_old_rank_errors"], report[key]["within_new_rank_errors"] = errors
             logging.info("Loss calibration evaluation %s", json.dumps(report, allow_nan=False))
         return preds, targets
+
+    def _diagnostic_sample_indices(self, loader, local_indices, labels):
+        if loader is not self.eval_test_loader:
+            raise RuntimeError("Diagnostics must run on eval_test_loader")
+        # DataManager concatenates classes in incremental order, retaining test order within each.
+        test_targets = np.asarray(self.data_manager._test_targets)
+        source_rows = np.concatenate([
+            np.flatnonzero(test_targets == cls) for cls in range(self._total_classes)
+        ]).astype(np.int64, copy=False)
+        if len(source_rows) != len(loader.dataset) or not np.array_equal(
+                test_targets[source_rows], loader.dataset.labels):
+            raise RuntimeError("Source index mapping does not match evaluation dataset")
+        if not np.array_equal(local_indices, np.arange(len(source_rows))):
+            raise RuntimeError("Diagnostic sample coverage/order mismatch")
+        sample_indices = source_rows[local_indices]
+        if not np.array_equal(test_targets[sample_indices], labels):
+            raise RuntimeError("Saved sample indices do not match labels")
+        return sample_indices
+
+    def _save_aprime_diagnostics(self, loader, batches, labels, delta):
+        fields = {k: np.concatenate([b[k] for b in batches]) for k in batches[0]}
+        fields["sample_indices"] = self._diagnostic_sample_indices(loader, fields.pop("local_indices"), labels)
+        directory = os.path.join("results", "aprime_full_diag", self.args["dataset"],
+                                 f"{self.args['prefix']}-seed{self.args['seed']}")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"task_{self._cur_task:03d}.npz")
+        if not self._known_classes:
+            # The bypass has no group comparison or residual features.
+            for key in ("S_old", "S_new", "C_old", "C_new", "phi1", "phi2", "u", "r"):
+                fields[key] = np.empty(0, dtype=delta.dtype)
+        layer = self.loss_calibration
+        with open(path, "xb") as output:
+            np.savez_compressed(output, **fields, labels=labels, delta=delta, delta_Aprime=delta,
+                                weights=layer.weights.detach().cpu().numpy(),
+                                theta=layer.theta.detach().cpu().numpy(),
+                                task=self._cur_task, known=self._known_classes, total=self._total_classes,
+                                evidence_r=layer.r, tau=layer.tau, amplitude=layer.amplitude,
+                                seed=self.args["seed"], pa_num_prototypes=self.pa_num_prototypes)
+        return path
 
     def eval_task(self, save_conf=False):
         y_pred, y_true = self._eval_cnn(self.test_loader)
