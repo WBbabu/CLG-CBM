@@ -23,7 +23,7 @@ from utils.data_manager import FeatureDataset
 
 import time
 from utils.data_manager import DataManager
-from utils.loss_calibration import configured_calibration, prediction_metrics, within_group_errors
+from utils.loss_calibration import LossCalibration, prediction_metrics, within_group_errors
 
 
 def _pa_integer(value, name, minimum):
@@ -89,11 +89,8 @@ class Player(BaseLearner):
     def __init__(self, args):
         super().__init__(args)
         self.args = args
-        self.loss_calibration = configured_calibration(self._device)
-        if self.loss_calibration is not None:
-            logging.info("Loss calibration enabled: A=2.0")
-            if self.loss_calibration.bidirectional:
-                logging.info("A'-DRC enabled: amax, detached distribution features, Top5 off")
+        self.loss_calibration = LossCalibration().to(self._device)
+        logging.info("A'-DRC enabled: amax, detached distribution features, A=2.0")
         self.pa_num_prototypes = _pa_integer(args.get("pa_num_prototypes", 1), "pa_num_prototypes", 1)
         self.local_protos = {}
         if self.pa_num_prototypes > 1:
@@ -307,7 +304,7 @@ class Player(BaseLearner):
         self._epoch_num = self.args["epochs"]
         if self.stage: optimizer = torch.optim.Adam(filter(lambda p: p.requires_grad, self._network.parameters()),lr=lr,weight_decay=0.0000)
         else: optimizer = torch.optim.Adam(model.gate.parameters(),lr=lr )
-        if self.stage and self._known_classes and self.loss_calibration is not None:
+        if self.stage and self._known_classes:
             optimizer.add_param_group({"params": self.loss_calibration.parameters()})
         
         scheduler = None
@@ -344,7 +341,7 @@ class Player(BaseLearner):
                     else: sg_inputs = None
 
                     logits,CSV = model.forward_explainer(inputs)
-                    if self._known_classes and self.loss_calibration is not None:
+                    if self._known_classes:
                         logits, _ = self.loss_calibration(logits, self._known_classes)
                     
                     loss = loss_function(logits,targets) 
@@ -377,7 +374,7 @@ class Player(BaseLearner):
                     if self.stage == 0: best_model = copy.deepcopy(model.gate)  
                     else:
                         best_model = [copy.deepcopy(model.explainer), copy.deepcopy(model.unity)]
-                        if self._known_classes and self.loss_calibration is not None:
+                        if self._known_classes:
                             best_calibration = copy.deepcopy(self.loss_calibration.state_dict())
                 
                 logging.info('task: %d, epoch:%d, train loss:%.6f,train accuracy: %.5f,test_accuracy:%.5f'  
@@ -571,7 +568,7 @@ class Player(BaseLearner):
                 inputs = inputs.float().to(self._device)
                 if self.stage:
                     logits,CSV = model.forward_explainer(inputs)
-                    if self._known_classes and self.loss_calibration is not None:
+                    if self._known_classes:
                         logits, _ = self.loss_calibration(logits, self._known_classes)
                 else:
                     logits = model.gate(inputs)
@@ -587,61 +584,45 @@ class Player(BaseLearner):
     def _eval_cnn(self,loader):
         y_pred, y_true = [], []
         calibrator = self.loss_calibration
-        top5_stats, drc_batches = [], []
+        drc_batches = []
         raw_predictions, offsets = [], []
         rank_errors = np.zeros((2, 2), dtype=np.int64)
         with torch.no_grad():
             for batch in loader:
                 inputs = batch[1].float().to(self._device)
                 targets = batch[2].long().to(self._device)
-                result = None
-
-                logits,CSV = self._network.forward_explainer(inputs)
-                
-                predicts = torch.topk(logits, k=self.topk, dim=1, largest=True, sorted=True)[1]  # [bs, topk]
-                if calibrator is not None:
-                    raw_predictions.append(predicts[:, 0].cpu().numpy())
-                    if self._known_classes:
-                        if calibrator.bidirectional or calibrator.r == 5:
-                            adjusted, delta, stats = calibrator(logits, self._known_classes, return_stats=True)
-                            fields = {k: v.cpu().numpy() for k, v in stats.items() if k != "delta"}
-                            if calibrator.r == 5:
-                                top5_stats.append(fields)
-                        else:
-                            adjusted, delta = calibrator(logits, self._known_classes)
-                        predicts = adjusted.topk(self.topk, dim=1).indices
-                    else:
-                        adjusted, delta = logits, logits.new_zeros(len(logits))
-                    if calibrator.bidirectional:
-                        if not self._known_classes:
-                            fields = dict(v2_logits=logits.cpu().numpy(), delta_v2=delta.cpu().numpy())
-                        fields.update(local_indices=batch[0].cpu().numpy(), raw_logits=logits.cpu().numpy(),
-                                      adjusted_logits=adjusted.cpu().numpy())
-                        drc_batches.append(fields)
-                    rank_errors[0] += within_group_errors(logits, targets, self._known_classes)
-                    rank_errors[1] += within_group_errors(adjusted, targets, self._known_classes)
-                    offsets.append(delta.cpu().numpy())
+                logits, _ = self._network.forward_explainer(inputs)
+                predicts = logits.topk(self.topk, dim=1).indices
+                raw_predictions.append(predicts[:, 0].cpu().numpy())
+                if self._known_classes:
+                    adjusted, delta, stats = calibrator(logits, self._known_classes, return_stats=True)
+                    fields = {k: v.cpu().numpy() for k, v in stats.items() if k != "delta"}
+                    predicts = adjusted.topk(self.topk, dim=1).indices
+                else:
+                    adjusted, delta = logits, logits.new_zeros(len(logits))
+                    fields = dict(v2_logits=logits.cpu().numpy(), delta_v2=delta.cpu().numpy())
+                fields.update(local_indices=batch[0].cpu().numpy(), raw_logits=logits.cpu().numpy(),
+                              adjusted_logits=adjusted.cpu().numpy())
+                drc_batches.append(fields)
+                rank_errors[0] += within_group_errors(logits, targets, self._known_classes)
+                rank_errors[1] += within_group_errors(adjusted, targets, self._known_classes)
+                offsets.append(delta.cpu().numpy())
                 y_pred.append(predicts.cpu().numpy())
                 y_true.append(targets.cpu().numpy())
-        
+
         preds, targets = np.concatenate(y_pred), np.concatenate(y_true)
-        if calibrator is not None:
-            delta = np.concatenate(offsets)
-            report = dict(task=self._cur_task, known=self._known_classes, total=self._total_classes,
-                          raw=prediction_metrics(np.concatenate(raw_predictions), targets, self._known_classes),
-                          adjusted=prediction_metrics(preds[:, 0], targets, self._known_classes),
-                          delta=dict(mean=float(delta.mean()), std=float(delta.std()),
-                                     min=float(delta.min()), max=float(delta.max())),
-                          weights=calibrator.weights.detach().cpu().tolist())
-            if calibrator.r == 5:
-                report["top5"] = calibrator.task_diagnostics(
-                    top5_stats, targets, delta, self._known_classes, self._total_classes)
-            if calibrator.bidirectional:
-                report["theta"] = calibrator.theta.detach().cpu().tolist()
-                report["aprime_full_diag"] = self._save_aprime_diagnostics(loader, drc_batches, targets, delta)
-            for key, errors in zip(("raw", "adjusted"), rank_errors.tolist()):
-                report[key]["within_old_rank_errors"], report[key]["within_new_rank_errors"] = errors
-            logging.info("Loss calibration evaluation %s", json.dumps(report, allow_nan=False))
+        delta = np.concatenate(offsets)
+        report = dict(task=self._cur_task, known=self._known_classes, total=self._total_classes,
+                      raw=prediction_metrics(np.concatenate(raw_predictions), targets, self._known_classes),
+                      adjusted=prediction_metrics(preds[:, 0], targets, self._known_classes),
+                      delta=dict(mean=float(delta.mean()), std=float(delta.std()),
+                                 min=float(delta.min()), max=float(delta.max())),
+                      weights=calibrator.weights.detach().cpu().tolist(),
+                      theta=calibrator.theta.detach().cpu().tolist(),
+                      aprime_full_diag=self._save_aprime_diagnostics(loader, drc_batches, targets, delta))
+        for key, errors in zip(("raw", "adjusted"), rank_errors.tolist()):
+            report[key]["within_old_rank_errors"], report[key]["within_new_rank_errors"] = errors
+        logging.info("Loss calibration evaluation %s", json.dumps(report, allow_nan=False))
         return preds, targets
 
     def _diagnostic_sample_indices(self, loader, local_indices, labels):
@@ -679,7 +660,7 @@ class Player(BaseLearner):
                                 weights=layer.weights.detach().cpu().numpy(),
                                 theta=layer.theta.detach().cpu().numpy(),
                                 task=self._cur_task, known=self._known_classes, total=self._total_classes,
-                                evidence_r=layer.r, tau=layer.tau, amplitude=layer.amplitude,
+                                evidence_r=1, tau=1.0, amplitude=layer.amplitude,
                                 seed=self.args["seed"], pa_num_prototypes=self.pa_num_prototypes)
         return path
 
