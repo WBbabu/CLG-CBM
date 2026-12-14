@@ -23,7 +23,7 @@ from utils.data_manager import FeatureDataset
 
 import time
 from utils.data_manager import DataManager
-from utils.loss_calibration import LossCalibration, prediction_metrics, within_group_errors
+from utils.loss_calibration import CPIR, LossCalibration, donor_split, prediction_metrics
 
 
 def _pa_integer(value, name, minimum):
@@ -90,7 +90,10 @@ class Player(BaseLearner):
         super().__init__(args)
         self.args = args
         self.loss_calibration = LossCalibration().to(self._device)
-        logging.info("A'-DRC enabled: amax, detached distribution features, A=2.0")
+        self.cpir_dir = os.path.join("results", "cpir", args["dataset"],
+                                     args["prefix"], f"seed_{args['seed']}")
+        os.makedirs(self.cpir_dir, exist_ok=False)
+        logging.info("MPPA + LOSS-v2 + CPIR enabled")
         self.pa_num_prototypes = _pa_integer(args.get("pa_num_prototypes", 1), "pa_num_prototypes", 1)
         self.local_protos = {}
         if self.pa_num_prototypes > 1:
@@ -150,12 +153,15 @@ class Player(BaseLearner):
                 self.ori_protos.append(cls_mean)
                 self.ori_covs.append(cls_cov)
                         
-    def get_image_embeddings(self,loader):
+    def get_image_embeddings(self, loader, *, return_indices=False):
 
         with torch.no_grad():
             features = []
             labels = []
-            for i, (_,images,targets) in enumerate(loader):
+            indices = []
+            for idx, images, targets in loader:
+                if return_indices:
+                    indices.append(idx.cpu())
                 images, targets = images.to(self._device), targets.to(self._device)
                 # images: [batch_size, 3, 224, 224]
                 image_features = self._network.extract_vector(images)
@@ -170,6 +176,8 @@ class Player(BaseLearner):
         features = np.array(features)
         labels = np.array(labels)
 
+        if return_indices:
+            return features, labels, torch.cat(indices).numpy()
         return features,labels
     
     def cluster(self,concept_cls,num_attributes=None):
@@ -510,12 +518,21 @@ class Player(BaseLearner):
         vectors_train = []
         labels_train = []
         new_protos, assignments = {}, {}
+        sources = []
 
         print("constructing pseudo features...")
         for class_idx in range(self._known_classes, self._total_classes):
             data, targets, idx_dataset = self.data_manager.get_dataset(np.arange(class_idx, class_idx+1), source='train', mode='train', ret_data=True)
             idx_loader = DataLoader(idx_dataset, batch_size=self.args["batch_size"], shuffle=False, num_workers=4)
-            vectors, labels = self.get_image_embeddings(idx_loader)
+            vectors, labels, local = self.get_image_embeddings(idx_loader, return_indices=True)
+            if self._known_classes:
+                # DataManager._select preserves original row order within each class.
+                rows = np.flatnonzero(self.data_manager._train_targets == class_idx)
+                if (not np.array_equal(np.sort(local), np.arange(len(rows)))
+                        or not np.all(labels == class_idx)
+                        or not np.array_equal(data, np.asarray(self.data_manager._train_data)[rows])):
+                    raise RuntimeError("Cannot verify training sample identities")
+                sources.append(rows[local])
             vectors_train.append(vectors)
             labels_train.append([class_idx]*len(vectors))
             if self.pa_num_prototypes > 1:
@@ -524,6 +541,8 @@ class Player(BaseLearner):
             
         for class_idx in range(0,self._known_classes):
             new_idx = self._relations[class_idx]
+            # Both K=1 and K>1 translate donor vectors without reordering rows.
+            sources.append(sources[new_idx - self._known_classes])
             if self.pa_num_prototypes == 1:
                 vectors_train.append(vectors_train[new_idx-self._known_classes]-self.ori_protos[new_idx].cpu().numpy()+self.ori_protos[class_idx].cpu().numpy())
             else:
@@ -543,6 +562,10 @@ class Player(BaseLearner):
         labels_train = np.concatenate(labels_train)
         
         self._feature_trainset = Pesudo_FeatureDataset(vectors_train,labels_train)
+        if self._known_classes:
+            self._feature_trainset.cpir_rows = donor_split(
+                labels_train, self._relations, self._known_classes, self._total_classes,
+                np.concatenate(sources), self.data_manager._train_targets)
         self.local_protos.update(new_protos)
 
     
@@ -581,50 +604,6 @@ class Player(BaseLearner):
         acc = (torch.sum(predictions == labels) / len(predictions) * 100)
         return acc
     
-    def _eval_cnn(self,loader):
-        y_pred, y_true = [], []
-        calibrator = self.loss_calibration
-        drc_batches = []
-        raw_predictions, offsets = [], []
-        rank_errors = np.zeros((2, 2), dtype=np.int64)
-        with torch.no_grad():
-            for batch in loader:
-                inputs = batch[1].float().to(self._device)
-                targets = batch[2].long().to(self._device)
-                logits, _ = self._network.forward_explainer(inputs)
-                predicts = logits.topk(self.topk, dim=1).indices
-                raw_predictions.append(predicts[:, 0].cpu().numpy())
-                if self._known_classes:
-                    adjusted, delta, stats = calibrator(logits, self._known_classes, return_stats=True)
-                    fields = {k: v.cpu().numpy() for k, v in stats.items() if k != "delta"}
-                    predicts = adjusted.topk(self.topk, dim=1).indices
-                else:
-                    adjusted, delta = logits, logits.new_zeros(len(logits))
-                    fields = dict(v2_logits=logits.cpu().numpy(), delta_v2=delta.cpu().numpy())
-                fields.update(local_indices=batch[0].cpu().numpy(), raw_logits=logits.cpu().numpy(),
-                              adjusted_logits=adjusted.cpu().numpy())
-                drc_batches.append(fields)
-                rank_errors[0] += within_group_errors(logits, targets, self._known_classes)
-                rank_errors[1] += within_group_errors(adjusted, targets, self._known_classes)
-                offsets.append(delta.cpu().numpy())
-                y_pred.append(predicts.cpu().numpy())
-                y_true.append(targets.cpu().numpy())
-
-        preds, targets = np.concatenate(y_pred), np.concatenate(y_true)
-        delta = np.concatenate(offsets)
-        report = dict(task=self._cur_task, known=self._known_classes, total=self._total_classes,
-                      raw=prediction_metrics(np.concatenate(raw_predictions), targets, self._known_classes),
-                      adjusted=prediction_metrics(preds[:, 0], targets, self._known_classes),
-                      delta=dict(mean=float(delta.mean()), std=float(delta.std()),
-                                 min=float(delta.min()), max=float(delta.max())),
-                      weights=calibrator.weights.detach().cpu().tolist(),
-                      theta=calibrator.theta.detach().cpu().tolist(),
-                      aprime_full_diag=self._save_aprime_diagnostics(loader, drc_batches, targets, delta))
-        for key, errors in zip(("raw", "adjusted"), rank_errors.tolist()):
-            report[key]["within_old_rank_errors"], report[key]["within_new_rank_errors"] = errors
-        logging.info("Loss calibration evaluation %s", json.dumps(report, allow_nan=False))
-        return preds, targets
-
     def _diagnostic_sample_indices(self, loader, local_indices, labels):
         if loader is not self.eval_test_loader:
             raise RuntimeError("Diagnostics must run on eval_test_loader")
@@ -643,26 +622,113 @@ class Player(BaseLearner):
             raise RuntimeError("Saved sample indices do not match labels")
         return sample_indices
 
-    def _save_aprime_diagnostics(self, loader, batches, labels, delta):
-        fields = {k: np.concatenate([b[k] for b in batches]) for k in batches[0]}
-        fields["sample_indices"] = self._diagnostic_sample_indices(loader, fields.pop("local_indices"), labels)
-        directory = os.path.join("results", "aprime_full_diag", self.args["dataset"],
-                                 f"{self.args['prefix']}-seed{self.args['seed']}")
-        os.makedirs(directory, exist_ok=True)
-        path = os.path.join(directory, f"task_{self._cur_task:03d}.npz")
-        if not self._known_classes:
-            # The bypass has no group comparison or residual features.
-            for key in ("S_old", "S_new", "C_old", "C_new", "phi1", "phi2", "u", "r"):
-                fields[key] = np.empty(0, dtype=delta.dtype)
-        layer = self.loss_calibration
-        with open(path, "xb") as output:
-            np.savez_compressed(output, **fields, labels=labels, delta=delta, delta_Aprime=delta,
-                                weights=layer.weights.detach().cpu().numpy(),
-                                theta=layer.theta.detach().cpu().numpy(),
-                                task=self._cur_task, known=self._known_classes, total=self._total_classes,
-                                evidence_r=1, tau=1.0, amplitude=layer.amplitude,
-                                seed=self.args["seed"], pa_num_prototypes=self.pa_num_prototypes)
-        return path
+    @torch.no_grad()
+    def _fit_cpir(self):
+        total, known = self._total_classes, self._known_classes
+        if self.pa_num_prototypes == 1:
+            centers = torch.stack(self.ori_protos[:total])[:, None, :]
+        else:
+            centers = torch.from_numpy(np.stack([self.local_protos[c] for c in range(total)]))
+        module = CPIR(known, centers.to(self._device))
+        dataset = self._feature_trainset
+        stats, learn = dataset.cpir_rows
+        if not len(stats) or not len(learn):
+            module.status = "empty"
+            return module
+
+        def collect(rows):
+            batches = []
+            size = self.args["batch_size"]
+            for start in range(0, len(rows), size):
+                x = dataset.features[rows[start:start+size]].float().to(self._device)
+                raw, _ = self._network.forward_explainer(x)
+                v2, _ = self.loss_calibration(raw, known)
+                rank = v2.topk(min(self.topk, total), dim=1).indices
+                batches.append(module.pairs(x, raw, v2, rank))
+            return {k: np.concatenate([b[k] for b in batches]) for k in batches[0]}
+
+        # Restore each individual mode, including any frozen BatchNorm modules.
+        modes = [(m, m.training) for m in self._network.modules()]
+        python_state, numpy_state = random.getstate(), np.random.get_state()
+        device = torch.device(self._device)
+        devices = [device] if device.type == "cuda" else []
+        try:
+            with torch.random.fork_rng(devices=devices):
+                self._network.eval()
+                module.fit(collect(stats), collect(learn), dataset.labels[learn].numpy())
+        finally:
+            random.setstate(python_state)
+            np.random.set_state(numpy_state)
+            for m, mode in modes:
+                m.training = mode
+        logging.info("CPIR task=%d status=%s beta=%g pairs=%d groups=%s",
+                     self._cur_task, module.status, module.beta, module.n_pair, module.ready)
+        return module
+
+    @torch.no_grad()
+    def _eval_cnn(self, loader):
+        if loader is not self.eval_test_loader:
+            raise RuntimeError("CPIR requires the final evaluation loader")
+        known, total = self._known_classes, self._total_classes
+        module = self._fit_cpir() if known else None
+        batches, predictions = [], []
+        for idx, images, labels in loader:
+            x = self._network.extract_vector(images.float().to(self._device)).float()
+            raw, _ = self._network.forward_explainer(x)
+            k = min(self.topk, total)
+            raw_rank = torch.topk(raw, k=k, dim=1, largest=True, sorted=True).indices
+            if module is None:
+                # Task 00 has no old group. Preserve the NPZ schema without scoring prototypes.
+                if not torch.isfinite(raw).all():
+                    raise ValueError("Nonfinite Task 00 logits")
+                v2, delta = raw, raw.new_zeros(len(raw))
+                order = raw_rank.cpu().numpy()
+                pred = order[:, 0]
+                group = np.ones_like(pred)
+                zeros = np.zeros(len(raw))
+                invalid = np.zeros(len(raw), dtype=bool)
+                fields = dict(top1=pred, top2=np.full_like(pred, -1), valid_pair=invalid,
+                              can_swap=invalid, flipped=invalid, group_v2=group, group_b=group,
+                              M=zeros, Q1=zeros, Q2=zeros, H=zeros, conditional_mean=zeros,
+                              E_B=zeros, M_prime=zeros, v2_pred=pred, b_pred=pred,
+                              b_adjusted_logits=raw.cpu().numpy())
+            else:
+                v2, delta = self.loss_calibration(raw, known)
+                ranking = v2.topk(k, dim=1).indices
+                pair = module.pairs(x, raw, v2, ranking)
+                order, fields = module.apply(pair, v2.cpu().numpy(), ranking.cpu().numpy())
+            predictions.append(order)
+            batches.append(dict(fields, local=idx.cpu().numpy(), labels=labels.cpu().numpy(),
+                                raw_logits=raw.cpu().numpy(), v2_logits=v2.cpu().numpy(),
+                                raw_pred=raw_rank[:, 0].cpu().numpy(),
+                                delta=delta.cpu().numpy()))
+        if not batches:
+            raise ValueError("Empty evaluation dataset")
+        data = {key: np.concatenate([b[key] for b in batches]) for key in batches[0]}
+        y = data['labels']
+        indices = self._diagnostic_sample_indices(loader, data.pop('local'), y)
+        data.update(sample_indices=indices, task=self._cur_task, known=known, total=total,
+                    beta=module.beta if known else 0.,
+                    regression_coef=module.coef if known else np.zeros((2, 3)),
+                    group_ready=module.ready if known else np.zeros(2, dtype=bool),
+                    fit_status=module.status if known else "bypassed",
+                    fit_pairs=module.n_pair if known else 0, seed=self.args["seed"],
+                    pa_num_prototypes=self.pa_num_prototypes,
+                    v2_weights=self.loss_calibration.weights.detach().cpu().numpy())
+        filename = os.path.join(self.cpir_dir, f"task_{self._cur_task:03d}.npz")
+        with open(filename, "xb") as handle:
+            np.savez_compressed(handle, **data)
+        before, after = data['v2_pred'] == y, data['b_pred'] == y
+        saved = before & (data['raw_pred'] != y)
+        report = dict(task=self._cur_task, flips=int(data['flipped'].sum()),
+                      protected=int((saved & after).sum()), v2_repairs=int(saved.sum()),
+                      v2=prediction_metrics(data['v2_pred'], y, known),
+                      b=prediction_metrics(data['b_pred'], y, known))
+        for name, mask in [('old', y < known), ('new', y >= known)]:
+            report[name] = dict(fixes=int((mask & ~before & after).sum()),
+                                harms=int((mask & before & ~after).sum()))
+        logging.info("CPIR evaluation %s", json.dumps(report, allow_nan=False))
+        return np.concatenate(predictions), y
 
     def eval_task(self, save_conf=False):
         y_pred, y_true = self._eval_cnn(self.test_loader)
