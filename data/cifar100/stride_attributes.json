@@ -1,0 +1,45 @@
+{
+  "coarse": [
+    {"name":"aquatic mammals","fine":[4,30,55,72,95]},
+    {"name":"fish","fine":[1,32,67,73,91]},
+    {"name":"flowers","fine":[54,62,70,82,92]},
+    {"name":"food containers","fine":[9,10,16,28,61]},
+    {"name":"fruit and vegetables","fine":[0,51,53,57,83]},
+    {"name":"household electrical devices","fine":[22,39,40,86,87]},
+    {"name":"household furniture","fine":[5,20,25,84,94]},
+    {"name":"insects","fine":[6,7,14,18,24]},
+    {"name":"large carnivores","fine":[3,42,43,88,97]},
+    {"name":"large man-made outdoor things","fine":[12,17,37,68,76]},
+    {"name":"large natural outdoor scenes","fine":[23,33,49,60,71]},
+    {"name":"large omnivores and herbivores","fine":[15,19,21,31,38]},
+    {"name":"medium-sized mammals","fine":[34,63,64,66,75]},
+    {"name":"non-insect invertebrates","fine":[26,45,77,79,99]},
+    {"name":"people","fine":[2,11,35,46,98]},
+    {"name":"reptiles","fine":[27,29,44,78,93]},
+    {"name":"small mammals","fine":[36,50,65,74,80]},
+    {"name":"trees","fine":[47,52,56,59,96]},
+    {"name":"vehicles 1","fine":[8,13,48,58,90]},
+    {"name":"vehicles 2","fine":[41,69,81,85,89]}
+  ],
+  "color": [
+    {"prompt":"A photo in which the main subject is predominantly red.","sources":[[8,66]]},
+    {"prompt":"A photo in which the main subject is predominantly orange.","sources":[[78,63]]},
+    {"prompt":"A photo in which the main subject is predominantly yellow.","sources":[[8,66]]},
+    {"prompt":"A photo in which the main subject is predominantly green.","sources":[[8,66]]},
+    {"prompt":"A photo in which the main subject is predominantly blue.","sources":[[8,66]]},
+    {"prompt":"A photo in which the main subject is predominantly purple.","sources":[[92,7]]},
+    {"prompt":"A photo in which the main subject is predominantly pink.","sources":[[92,7]]},
+    {"prompt":"A photo in which the main subject is predominantly gray.","sources":[[78,62]]},
+    {"prompt":"A photo in which the main subject is predominantly brown.","sources":[[78,62]]},
+    {"prompt":"A photo in which the main subject is predominantly white.","sources":[[8,66]]},
+    {"prompt":"A photo in which the main subject is predominantly black.","sources":[[8,66]]},
+    {"prompt":"A photo of a multicolored subject with no single dominant color.","sources":[[70,32],[81,50]]}
+  ],
+  "pattern": [
+    {"prompt":"A photo of a subject with no distinct surface pattern.","sources":[[74,82],[65,6]]},
+    {"prompt":"A photo of a subject whose most prominent surface pattern is stripes or bands.","sources":[[6,65],[78,12]]},
+    {"prompt":"A photo of a subject whose most prominent surface pattern is small spots or speckles.","sources":[[19,64]]},
+    {"prompt":"A photo of a subject whose most prominent surface pattern is large contrasting patches.","sources":[[19,14]]},
+    {"prompt":"A photo of a subject with a mixed or other distinct surface pattern, such as a floral or geometric design.","sources":[[19,63],[40,20]]}
+  ]
+}

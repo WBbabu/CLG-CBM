@@ -21,10 +21,34 @@ from utils.data_manager import FeatureDataset
 
 import time
 from utils.data_manager import DataManager
+
+
+def _module_enabled(name):
+    value = os.environ.get(name, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1")
+    return value == "1"
+
+
 class Player(BaseLearner):
     # for validation only
     def __init__(self, args):
         super().__init__(args)
+        self.use_gmpa = _module_enabled("CLG_GMPA")
+        self.use_stride = _module_enabled("CLG_STRIDE")
+        self.use_pscbm = _module_enabled("CLG_PSCBM")
+        if self.use_stride:
+            if args["dataset"].lower() != "cifar100":
+                raise ValueError("STRIDE-Base requires CIFAR-100 attributes")
+            from utils.stride import Stride
+            self.stride = Stride()
+        if self.use_pscbm:
+            if args["dataset"].lower() != "cifar100":
+                raise ValueError("C1-Original thresholds and K configured only for CIFAR-100")
+            self.owners, self.aliases = [], []
+        if self.use_gmpa:
+            from utils.gmpa import G3
+            self.gmpa = G3(args["seed"])
         self.args = args
         self._network = PrototypicalNet(args,pretrained=False,device=self._device)
         self._network = self._network.to(self._device)
@@ -64,8 +88,14 @@ class Player(BaseLearner):
         # prototype construction
         print("building protos...")
         with torch.no_grad():
-            train_features,train_labels = self.get_image_embeddings(self.train_loader)
+            indices = [] if self.use_stride else None
+            train_features,train_labels = self.get_image_embeddings(self.train_loader, indices)
             train_features,train_labels = torch.from_numpy(train_features).float(),torch.from_numpy(train_labels).float()
+            if self.use_stride:
+                if len(train_labels) != len(self.train_loader.dataset):
+                    raise ValueError("Incomplete STRIDE training traversal")
+                self.stride.collect(self._cur_task, train_features, train_labels, torch.cat(indices),
+                                    self._network, clip.tokenize)
             for i in range(self._known_classes, self._total_classes):
                 index = torch.nonzero(train_labels == i)
                 index = index.squeeze()
@@ -75,13 +105,17 @@ class Player(BaseLearner):
 
                 self.ori_protos.append(cls_mean)
                 self.ori_covs.append(cls_cov)
+                if self.use_gmpa:
+                    self.gmpa.fit(self._cur_task, i, class_data.numpy())
                         
-    def get_image_embeddings(self,loader):
+    def get_image_embeddings(self,loader,indices=None):
 
         with torch.no_grad():
             features = []
             labels = []
-            for i, (_,images,targets) in enumerate(loader):
+            for i, (idx,images,targets) in enumerate(loader):
+                if indices is not None:
+                    indices.append(idx.cpu())
                 images, targets = images.to(self._device), targets.to(self._device)
                 # images: [batch_size, 3, 224, 224]
                 image_features = self._network.extract_vector(images)
@@ -163,6 +197,15 @@ class Player(BaseLearner):
                     selected_idxes.append(elem)
                     break
         selected_idxes = np.array(selected_idxes[:num_attributes])
+        if self.use_stride:
+            self.stride.observe(concept_cls, attributes, counter)
+        if self.use_pscbm:
+            from utils.pscbm import select_concepts
+            selected_idxes, owners, aliases = select_concepts(
+                selected_idxes, counter, concept_cls, self._known_classes,
+                train_features, train_labels, attribute_embeddings)
+            self.owners.extend(owners)
+            self.aliases.extend([tuple(attributes[k] for k in group) for group in aliases])
         for j in selected_idxes: self.raw_concepts.append(attributes[j])
         return attribute_embeddings[selected_idxes].clone().detach(), class_name_embeddings.clone().detach()
 
@@ -192,6 +235,10 @@ class Player(BaseLearner):
         self.pool = int(task_size * self.args["pool"])
         # load bottleneck
         attributes_embeddings,class_names = self.cluster(self.concept_cls,self.pool)  
+        if self.use_pscbm:
+            self.pool = len(attributes_embeddings)
+            if not self.pool and self.bottleneck is None:
+                raise ValueError("C1-Original found no valid initial concepts")
 
         self.names  = class_names if self.names == None else torch.cat((self.names,class_names),dim=0) 
         self.bottleneck = attributes_embeddings.to(self._device) if self.bottleneck is None else torch.concat((self.bottleneck,attributes_embeddings.to(self._device)),dim=0)
@@ -210,6 +257,8 @@ class Player(BaseLearner):
         self.stage=1
         self._network.update_explainer(self.pool,task_size,bias=False)
         self._network.explainer, self._network.unity = self._train(self._network,self.train_loader,self.test_loader)
+        if self.use_stride:
+            self.stride.fit(self._network, self.names)
         
         self.test_loader = self.eval_test_loader
         
@@ -376,7 +425,12 @@ class Player(BaseLearner):
             
         for class_idx in range(0,self._known_classes):
             new_idx = self._relations[class_idx]
-            vectors_train.append(vectors_train[new_idx-self._known_classes]-self.ori_protos[new_idx].cpu().numpy()+self.ori_protos[class_idx].cpu().numpy())
+            if self.use_gmpa:
+                # Keep the official matched class for the row budget only.
+                count = len(vectors_train[new_idx-self._known_classes])
+                vectors_train.append(self.gmpa.sample(self._cur_task, class_idx, count))
+            else:
+                vectors_train.append(vectors_train[new_idx-self._known_classes]-self.ori_protos[new_idx].cpu().numpy()+self.ori_protos[class_idx].cpu().numpy())
             labels_train.append([class_idx]*len(vectors_train[-1])) 
 
         vectors_train = np.concatenate(vectors_train)
@@ -419,6 +473,7 @@ class Player(BaseLearner):
         return acc
     
     def _eval_cnn(self,loader):
+        diagnostics = []
         y_pred, y_true = [], []
         with torch.no_grad():
             for batch in loader:
@@ -427,12 +482,25 @@ class Player(BaseLearner):
                 result = None
 
                 logits,CSV = self._network.forward_explainer(inputs)
+                if self.use_stride:
+                    views, info = self.stride.evaluate(logits, CSV)
+                    logits = views["full"]
                 
                 predicts = torch.topk(logits, k=self.topk, dim=1, largest=True, sorted=True)[1]  # [bs, topk]
 
+                if self.use_stride:
+                    predictions = {k: v.topk(self.topk).indices[:, 0].cpu() for k, v in views.items()
+                                   if k != "full"}
+                    predictions["full"] = predicts[:, 0].cpu()
+                    diagnostics.append((targets.cpu(), {k: v.cpu() for k, v in views.items()},
+                                        info.cpu(), predictions))
                 y_pred.append(predicts.cpu().numpy())
                 y_true.append(targets.cpu().numpy())
         
+        if self.use_stride:
+            self.stride.report(diagnostics, self._known_classes)
+            logging.info("STRIDE seen=%d fused=%d flips=%d", self.stride.seen,
+                         self.stride.used, self.stride.flips)
         return np.concatenate(y_pred), np.concatenate(y_true)  
         
     def eval_task(self, save_conf=False):
