@@ -1,0 +1,7 @@
+{
+    "concept_budgets": [16, 32, 64],
+    "ridge_relative": 0.001,
+    "mapping_steps": 20,
+    "mapping_lr": 0.001,
+    "alignment_weight": 1.0
+}
