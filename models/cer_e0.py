@@ -214,7 +214,7 @@ class MappingObjective:
             pred = (self.f @ F.normalize(raw[part], dim=1).T).pow(3)
             yield F.cosine_similarity(pred, target, dim=0, eps=1e-14)
 
-    def backward(self, raw, alignment_weight=1.):
+    def backward(self, raw, alignment_weight=1., *, trace=False):
         """Accumulate the actual Adam gradient, logging both component norms."""
         import torch
         raw.grad = None
@@ -233,6 +233,8 @@ class MappingObjective:
         if not np.isfinite(host).all():
             raise ArithmeticError("nonfinite concept loss or gradient")
         loss, alignment, cls, align, total = map(float, host)
+        if trace:
+            self.components = (grad_cls, raw.grad.detach() - grad_cls)
         return {"ridge": loss, "alignment": alignment, "grad_cls_l2": cls,
                 "grad_align_l2": align, "grad_total_l2": total,
                 "align_over_cls": align / cls if cls else None}

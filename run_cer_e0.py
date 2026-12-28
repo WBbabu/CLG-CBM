@@ -455,7 +455,25 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--stop-after-task", type=int, help="inclusive final task")
+    parser.add_argument("--convergence", action="store_true", help="dev-only continuous mapping probes")
+    parser.add_argument("--probe-steps", nargs="+", type=int, metavar="N",
+                        help="strictly increasing checkpoints including 0 and 20 (default through 1000)")
+    parser.add_argument("--carry-step", type=int, help="checkpoint inherited by the next task (default 20)")
+    parser.add_argument("--t0-steps", type=int)
+    parser.add_argument("--inc-steps", type=int)
     args = parser.parse_args()
+    if args.convergence:
+        from utils.cer_budget import probe_schedule
+        try:
+            args.probe_steps, args.carry_step = probe_schedule(args.probe_steps, args.carry_step)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif args.probe_steps is not None or args.carry_step is not None:
+        parser.error("--probe-steps and --carry-step require --convergence")
+    budgets = [v for v in (args.t0_steps, args.inc_steps) if v is not None]
+    if args.convergence or budgets:
+        if args.split != "dev" or min(budgets, default=0) < 0 or (args.convergence and budgets):
+            parser.error("budget runs require dev and nonnegative budgets, separate from --convergence")
     cfg = resolve(args.config, args.cer_config, args.split, device=args.device,
                   prefix=args.prefix, seed=args.seed, batch_size=args.batch_size)
     p = cfg["protocol"]
@@ -512,7 +530,13 @@ def run_seed(args, cfg, output):
                  "checkpoint": str(args.checkpoint.resolve()), "output": str(output.resolve()),
                  "train_per_class": 400 if args.split == "dev" else 500,
                  "evaluation_per_class": 100, "partition_rng": "RandomState(seed + original ID)"}
-    run_stream(stream, encoder, output, device=device, metadata=metadata, effective=effective,
+    runner = run_stream
+    if args.convergence or args.t0_steps is not None or args.inc_steps is not None:
+        from functools import partial
+        from utils.cer_budget import run_budget
+        runner = partial(run_budget, local=args.convergence, t0=args.t0_steps, inc=args.inc_steps,
+                         checkpoints=args.probe_steps, carry_step=args.carry_step)
+    runner(stream, encoder, output, device=device, metadata=metadata, effective=effective,
                relative=alg["ridge_relative"], probe_steps=alg["mapping_steps"],
                budgets=alg["concept_budgets"], lr=alg["mapping_lr"],
                alignment_weight=alg["alignment_weight"],
