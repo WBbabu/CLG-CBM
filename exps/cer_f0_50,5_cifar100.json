@@ -1,0 +1,15 @@
+{
+  "dataset": "cifar100",
+  "split": "dev",
+  "init_cls": 50,
+  "increment": 5,
+  "fixed_epochs": 60,
+  "fixed_milestones": [30, 40, 50],
+  "seed": 1993,
+  "order_seed": 1993,
+  "data_root": "../clgcbm_datasets",
+  "concept_dir": "data/cifar100",
+  "checkpoint": "../shared_models/CLIP/checkpoints/ViT-B-16/ViT-B-16.pt",
+  "output": "results/CER-CBM/formal/F0",
+  "study": "F0"
+}
