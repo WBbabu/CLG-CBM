@@ -2,7 +2,7 @@
 
 ## 1　边界与决策
 
-适用分支 CLG-CBM_CER，开发基线 7a5bcf2104e4a19d963d3185234773d7c7f6adcc。本文与新增入口只处理**第一阶段**。要回答的问题是，同一历史信息摘要能否预报同一组有限、可实现的概念更换对旧训练交叉熵的影响。所有分支均真实更新概念层和全类分类器，分支不得写回共同模型。没有实施由 P4 决定正式选词的第二阶段，也没有实施完整第三阶段训练。
+适用分支 CLG-CBM_CER，CUDA 改造基线 a03865cace6328542e03428836b701ff9569213e。本文与新增入口只处理**第一阶段**。要回答的问题是，同一历史信息摘要能否预报同一组有限、可实现的概念更换对旧训练交叉熵的影响。所有分支均真实更新概念层和全类分类器，分支不得写回共同模型。没有实施由 P4 决定正式选词的第二阶段，也没有实施完整第三阶段训练。
 
 保留已有 P1A、P1B、P1C、R00–R11、prev10 与 GMPA 的实验材料。本文 P1–P6 是**估计方法**的编号。原四格 R10 曾净增旧正确 168、损失新正确 8，prev10 在固定 R00 分组下净增旧正确 275，不能纠正组间错。CPIC 的伪旧净增 66 与真实旧净损 69 是两条历史摘要，分母与配对未核实，不合并成一次配对差值。这些证据要求独立检查压缩偏差、泛化与真实决策。
 
@@ -61,23 +61,26 @@
 
 ## 2　数学与代码路径
 
-全部估值与公共轨迹使用 NumPy FP64。真实入口由本地冻结 CLIP ViT-B/16 提取单位视觉特征和可见文本向量，CLIP 编码精度仍依赖本地模型和设备。训练阶段不开放官方 test。
+本节描述 torch-v2。正式第一阶段以单进程、单张可见 GPU 运行。原 NumPy 入口只保留合成数学参考，真实研究不运行 CPU 组。CLIP 编码按原模型精度，映射、训练、统计、估值、P6 及留出主计算在同一 CUDA 设备采用 FP64。训练阶段不开放官方 test。
 
 | 文件 | 关键函数与数学职责 |
 |---|---|
 | run_cer_proxy.py | prepare、trace、score、seal。fit_common 训练共同状态，lock_pairs 独立试换，precommit 盲选后封存。只训练 P1 轨迹 |
-| models/cer_joint_train.py | fit_block、diagnostics、l1_scale_audit。显式链式梯度、Adam、近端 L1、语义对齐和单位化 |
-| utils/cer_proxy_stream.py | split_t0、make_source、arrive、audit。复用原始训练划分、冻结 CLIP 和当期文本释放 |
-| utils/cer_proxy_candidates.py | extend、sparse_scores、propose_common、trial_start、rewire、refit_equal、rank_audit。试换不读高信息组 |
-| utils/cer_proxy_archive.py | archive_birth、expand_anchor、expand_correction、validate_view。困难软组、压缩切平面和未来行质量展开 |
-| utils/cer_proxy_risk.py | risk_and_grad。P1–P4、Q、D 独立视图及分段导数 |
-| utils/cer_proxy_reference.py | scalar_ce 用逐样本求和独立复核。prepare_audit、audit_prepared 从原始分布重建锚点与切平面双界 |
-| utils/cer_proxy_gmpa.py | fit_birth、sample_fixed。参照历史分支 c4a49b5 的 G3，只用所需的训练统计和固定采样 |
-| utils/cer_proxy_io.py | publish、states、load_view、verify_lock。原子发布、字段白名单、SHA-256 及前缀检查 |
-| utils/cer_proxy_truth.py | truth_stage。P6 复核已锁风险、梯度、插值、年龄、零和盲区和方向误差 |
-| audit_cer_proxy.py | verify、truth、holdout、summarize、compare。保留逐图预测、掩蔽干预、分层配对、独立训练延长结果 |
-| utils/cer_proxy_analysis.py | decompose、rank_stats、compare_set、paired_times、budget_check、compare。重新核验盲选、三层反转与工程门槛 |
-| tests/cer_proxy_scale.py | 512 维、250–1,000 词、25–100 类压力试验，可单独复核 |
+| utils/cer_proxy_device.py | runtime、tensor、host、Meter、load_model、load_view。设备绑定、显式传输、资源计数和视图校验 |
+| models/cer_proxy_torch_train.py | fit_pack、fit_block、diagnostics、l1_scale_audit。显式链式梯度、独立 Adam、近端 L1、语义对齐和单位化 |
+| utils/cer_proxy_stream.py | split_t0、make_source、arrive、audit。原始训练划分、冻结 CLIP 和当期文本释放，编码后保留设备张量 |
+| utils/cer_proxy_torch_candidates.py | extend、propose_common、panel、rewire、refit_many、rank_audit。删除条件排名与分块独立拟合 |
+| utils/cer_proxy_torch_risk.py | archive_birth、expand_correction、batch_risk、score_arm。困难软组、切平面、未来行展开、分臂估值和分段导数 |
+| utils/cer_proxy_torch_gmpa.py | fit_birth、sample_fixed。仅 P5 使用，每类三分量全协方差 EM 和固定配对抽样 |
+| utils/cer_proxy_io.py | publish、states、execution、verify_lock、audit_barrier。原子发布、白名单、版本、SHA-256、前缀及四锁检查 |
+| audit_cer_proxy.py、utils/cer_proxy_torch_truth.py | truth_stage。P6 独立重建真实经验风险、斜率与双界，逐臂复核封存数值和截断分支 |
+| utils/cer_proxy_torch_eval.py | holdout_stage、training_effects。显式 CBL 预测、分层配对、列掩蔽和路径干预 |
+| utils/cer_proxy_analysis.py | CPU 汇总已落盘的小表。复核盲选、反转、候选机会与研究门槛 |
+| tests/cer_proxy_cuda_scale.py | 512 维、250–1,000 词、25–100 类合成压力，旧 NumPy 及独立恒等式检查 |
+| tests/cer_proxy_cuda_verify.sh、tests/cer_proxy_cuda_accept.py | Linux 合成验收、逐名验证、压力、分进程续跑和封存后审核 |
+| tests/cer_proxy_cuda_preflight.py、tests/cer_proxy_gpu.sh | 设备与线性代数预检、可选独立输入核验、单轨迹运行、恢复和结果提取 |
+
+原 models/cer_joint_train.py 继续提供超参数、调度和独立 NumPy 对照。原 archive、risk、gmpa、truth、reference、effect 等模块用于字段定义、参考计算与回归。禁止在真实执行中以 NumPy 补算失败分支。
 
 ### 2.1 归档和展开
 
@@ -108,69 +111,135 @@ P5 各类独立拟合三成分全协方差 GMM，k-means 初始化、n_init=1、
 - 主估值池含 8 个换词和 keep。训练保护子集要求相对固定第 5 轮锚点及同预算 keep，同时满足全类真新正确数不降、错入旧类数不增和新组内正确数不降。keep 始终是拒绝换词的参照，即使其自身失守也单独记录。仅按旧侧无罚代理 CE 判断动作价值，不能将这个估价问题当作完整算法的接纳规则。
 - 按固定原始 ID 逐图配对，记录 OO、ON、NO、NN 的直接纠错净增、错转错、组内预测、出生错误修复和原正确保留。出生分层固定使用本条共同轨迹的出生状态；两项净增之和必须等于旧样本净增。逐词屏蔽旧行、新行及所有行，记录复原贡献。屏蔽说明当前模型依赖性，重连和等预算重训另测可替代性。
 
+### 2.4　设备、优化与精度
+
+| 计算 | 执行位置与精度 | 选择依据 |
+|---|---|---|
+| 读取图像、预处理、分词、词名/来源过滤、类序和训练划分 | CPU，保留原库与整数 ID | 相同的标签和词释放时间，不预取尚未出生的数据 |
+| 图像与文本编码、归一化 | CUDA，冻结 CLIP 原生精度 → FP32 输出边界 → FP64 范数 | 保留原编码器的输出舍入，单位化后不把训练特征换回 NumPy |
+| CBL、全类头、CE、语义损失、Adam 两个矩、逐元素近端 | CUDA FP64 | 临界激活和自适应分母敏感。手写批量解析梯度由 autograd、原始数学实现核验 |
+| 删除、条件梯度、有效秩、重连和候选试拟合 | CUDA FP64，稳定排序，索引 int64 | 秩不足时也按 1e−10 相对奇异值阈值重连。数值排名后按原 ID 和既定规则去重 |
+| 历史矩、困难分组、锚点切线、P1–P4、D、Q、P6 | CUDA FP64 | 小量相减及截断分支可能改变 10⁻⁶ 级排序。保持逐出生批计算和封存比对 |
+| P5 | CUDA FP64 的 k-means++ 距离、Lloyd、全协方差 EM、Cholesky、三角解、样本变换与 CE | 原协议伪样本先舍入至 FP32 再用 FP64 单位化。只允许固定配对样本 |
+| 保护、预测、分组、历史修复、功能干预 | CUDA FP64、布尔及整数 | 并列取最小原始类 ID。分类严格经过 xUᵀ、再乘 Wᵀ。WU 仅供历史代理及审核计算 |
+| 预登记随机流、标量决策与封存 | CPU | NumPy 原种子、样本顺序、随机提案、GMM 初始化随机数、分量计数、标准白噪声和洗牌保持配对。小表按原顺序汇总风险、保护布尔值和有容差的盲选，写 JSON/NPZ、哈希及日志 |
+
+- 禁用 TF32，训练与估值不开 AMP。FP32 不能区分此处 λ₁ 上下各 10⁻¹² 的两种首步开通状态。保留 FP64 会限制消费卡上的理论吞吐。是否提速、哪些阶段受启动或 I/O 限制，用实机记录判断。
+- 普通 Adam 无法直接表达当前对角步长下的近端 L1。张量实现保留两个独立时钟、继承轴 0.1 倍学习率、当前轴完整学习率、热身和调度。历史与当前分类梯度、立方语义梯度均保留。仅当 U 行与文本 T 逐元素完全相等且立方响应有效时，语义导数在数学上精确为零。若该行两阶动量也全零、范数距 1 不超过 32 个 FP64 eps，则保持单位行，避免反复归一化的舍入被 Adam 放大。零响应仍报错，非零分类梯度、近似相等的方向和旧动量仍生效。首末检查点都没有连接不能推出中间未激活。swap、reset 的 fit.column.active_steps 统计截至本次预算为止，近端更新后该列至少有一个非零读取的分类头更新步数，只用于诊断。
+- 同一时点按宽度、5/20 轮时限分桶。每条分支有自己的 U、W、两个 Adam 状态，与 keep 共用预定样本顺序和原始输入。延长分支保留同一次优化的第 5 轮前缀。分块只控制同时在设备上处理的模型或类别数，不改变每批 64 个训练样本。评分缓存所有待审头的仿射矩阵，分臂逐出生批加载，P5 每个出生批一次抽样供全部头共用。P6 独立重建相同抽样。功能干预逐头处理，复用 keep，不构造全部头乘全部图的常驻张量。
+- P5 保留 3 个高斯分量、单次 k-means++ 初始化、全协方差加 10⁻⁶ I、平均对数似然变化小于 10⁻³ 收敛、最多 100 次 EM。任一分量硬计数或 ESS 小于 2 时仅该类重试，初始加 5 次确定性重试。未收敛或非正定直接失败。空簇需要重定位时按距离选最远点，等距按数据顺序，极端并列可能与 sklearn 的部分排序不同。并行归约和库实现也可能使临界分配存在差异，不能宣称逐比特复现。白噪声保留在原 NumPy 流以固定种子语义，送 GPU 后完成全协方差变换，无 sklearn 拟合回退。
+
 ## 3　运行与恢复
 
-依赖沿用现有 NumPy、SciPy、scikit-learn、threadpoolctl。真实训练集模拟还需现有项目的 PyTorch、torchvision、OpenAI CLIP 包和本地模型权重。无自动安装或下载。使用 Python 3.11 或兼容版本。所有命令在仓库根目录执行。选择新的输出路径，父目录须存在，训练与审核目录分离。训练和审核使用同一代码版本与环境。建议固定 BLAS 线程数为 1，入口同样设定线程池限制。
+仓库根目录下使用现有 Python、NumPy、SciPy、scikit-learn、threadpoolctl、PyTorch。真实入口另需 torchvision、OpenAI CLIP、冻结的本地 ViT-B/16 以及 CIFAR-100 训练分区。目标为 Linux Python 3.10.22、torch 1.13.0、CUDA 11.7、torchvision 0.14.0，GPU 为三张独立 RTX 4090。以目标机实际输出为准。验证脚本不安装依赖、不加载真实数据。不要继续旧 CPU 版本的实验目录或旧启动脚本。
 
-### 3.1 本地无真实数据复核
+### 3.1　服务器合成验收
 
-```powershell
-$env:OPENBLAS_NUM_THREADS = '1'
-$env:OMP_NUM_THREADS = '1'
-$env:MKL_NUM_THREADS = '1'
-$env:PYTHONPATH = (Get-Location).Path
-python -B -m unittest discover -s tests -p 'test_cer*.py' -v
-python -B -m tests.cer_proxy_scale
-$R = Join-Path $env:TEMP 'cer-proxy-synthetic-run01'
-$A = Join-Path $env:TEMP 'cer-proxy-synthetic-audit01'
-python -B run_cer_proxy.py prepare --root $R --plan synthetic
-python -B run_cer_proxy.py trace --root $R
-python -B run_cer_proxy.py score --root $R
-python -B run_cer_proxy.py seal --root $R
-python -B audit_cer_proxy.py verify --root $R
-python -B audit_cer_proxy.py truth --root $R --report $A
-python -B audit_cer_proxy.py holdout --root $R --report $A
-python -B audit_cer_proxy.py summarize --root $R --report $A
-```
+本机只做完整单元测试。Windows 没有 GPU 时保留 CUDA 跳过记录。服务器要求单个数字掩码，设置 PCI_BUS_ID 以便与 nvidia-smi 对齐。只用启动环境选择物理卡，程序一律使用 cuda:0。不把物理卡索引传入逻辑设备参数。每次启动进程都保留相同的可见性、工作区和线程设置。
 
-每步都须检查退出码，异常后先定位原因。synthetic 是 6+3+3、16 维、每类 48/12。改用新路径，换成 synthetic-long 或 synthetic-short，分别跑 25+5×5 与 45+5、32 维、每类 60/12。长短轨迹同一套 50 类和末五类，均为按原类别生成的三模态模拟。合成词带唯一可追溯的模拟 ID，不提供真语义结论。
-
-### 3.2 获得后续授权后才可使用的 T0 训练集内部协议
-
-下列是运维说明。本阶段未执行。只加载 CIFAR-100 训练分区，原始类序 1993 前 50 类，每个原类别使用 1993 加原类号的固定种子，400 图训练、100 图隔离。long1994 与 long1995 只对原 50 类内部重排，训练与留出 ID 不变。short1993 与 long1993 配对最后五类。三条长轨迹共享图片，不能当成三个独立数据集。原有开发划分曾用于既有研究，不能称新鲜盲测。没有官方测试入口。
-
-```bash
-set -euo pipefail
+~~~bash
+conda activate clgcbm
+cd "$HOME/projects/CLG-CBM"
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUBLAS_WORKSPACE_CONFIG=:4096:8
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-export PYTHONPATH="$PWD"
-: "${CIFAR_ROOT:?provide the existing CIFAR100 root}"
-: "${CLIP_VIT_B16:?provide the local checkpoint file}"
-: "${PROXY_OUT:?provide a fresh parent output path}"
-mkdir -p "$PROXY_OUT"
-python -B -m unittest discover -s tests -p 'test_cer*.py' -q
-data=(--data-root "$CIFAR_ROOT" --checkpoint "$CLIP_VIT_B16" --concept-dir "$PWD/data/cifar100" --device cuda:0)
-for plan in long1993 long1994 long1995 short1993; do
-  r="$PROXY_OUT/$plan"
-  python -B run_cer_proxy.py prepare --root "$r" --plan "$plan" --checkpoint "$CLIP_VIT_B16"
-  python -B run_cer_proxy.py trace --root "$r" "${data[@]}"
-  python -B run_cer_proxy.py score --root "$r"
-  python -B run_cer_proxy.py seal --root "$r"
-  python -B audit_cer_proxy.py verify --root "$r"
-done
-# Only after all four learning runs and their blind decisions have been sealed.
-summaries=()
-for plan in long1993 long1994 long1995 short1993; do
-  r="$PROXY_OUT/$plan"
-  a="$PROXY_OUT/audit-$plan"
-  python -B audit_cer_proxy.py truth --root "$r" --report "$a" "${data[@]}"
-  python -B audit_cer_proxy.py holdout --root "$r" --report "$a" "${data[@]}"
-  python -B audit_cer_proxy.py summarize --root "$r" --report "$a"
-  summaries+=("$a/summary/summary.json")
-done
-python -B audit_cer_proxy.py compare --summaries "${summaries[@]}" --output "$PROXY_OUT/compare.json"
-```
+export PROXY_OUT="$PWD/results/CER-CBM/proxy-gpu-$(git rev-parse --short=12 HEAD)"
+export CIFAR_ROOT="$HOME/projects/clgcbm_datasets"
+export CLIP_VIT_B16="$HOME/projects/shared_models/CLIP/checkpoints/ViT-B-16/ViT-B-16.pt"
+mkdir -p "$PROXY_OUT/logs"
+df -h "$PROXY_OUT"
+nvidia-smi --query-gpu=index,name,uuid,driver_version,memory.free --format=csv
+command -v flock
+command -v tmux
+~~~
 
-四条轨迹在操作流程上统一先锁再评。程序强制的是**单条轨迹全阶段及所有评分**的封存，独立比较入口另检查四条清单一致性。不同机器、CLIP 版本或非确定性计算可能导致重新提取的训练特征哈希不同，必须调查后在可复现环境按新路径重建，禁止跳过检查。设备选项仅管冻结编码，统计与公共拟合均为 CPU FP64。加载本地权重前确认来源。
+先运行设备及分解预检。输出的三个 UUID 必须互异且与指定卡一致。torch 1.13 使用驱动 UUID 接口，禁止按同名显卡推断身份。脚本记录 CUDA 编译架构，运行短宽与高窄双精度 SVD、稳定排序、批量正定分解和三角求解。CUDA 11.7 对 Ada 的支持取决于二进制及驱动，最终以实机结果为准。
+
+~~~bash
+(
+  set -euo pipefail
+  for gpu in 0 1 2; do
+    CUDA_VISIBLE_DEVICES=$gpu python -B -m tests.cer_proxy_cuda_preflight | tee "$PROXY_OUT/logs/device-$gpu.log"
+  done
+)
+~~~
+
+新验收目录须不存在。完整脚本在已激活环境中运行，使用仓库的 tests 包，保留 tests 发现根目录供旧模块导入。按发现的测试 ID 逐一核对实际成功集合、必需 CUDA ID 及历史最低覆盖，拒绝跳过、重复、遗漏和预期失败。本版发现 255 项，其中指定 CUDA 专项 13 项。完整脚本包括环境、求解器、全量回归、512 维压力、合成 T0 中断和新进程恢复、评分、封存、验证、P6、留出及摘要。逐一核验 10 份资源及必要事件，日志结尾给出退出码。运行失败须先调查，禁止通过放宽容差或换 CPU 继续。
+
+~~~bash
+(
+  set -euo pipefail
+  CUDA_VISIBLE_DEVICES=0 bash tests/cer_proxy_cuda_verify.sh "$PROXY_OUT/check-0-$(date +%Y%m%d-%H%M%S)"
+  for gpu in 1 2; do
+    CUDA_VISIBLE_DEVICES=$gpu python -B -m tests.cer_proxy_cuda_scale --device cuda:0 --chunk 8 | tee "$PROXY_OUT/logs/scale-$gpu.jsonl"
+  done
+)
+~~~
+
+另两卡可在各自终端分别跑压力命令。若卡、驱动或输出卷不同，分别重做完整验收。检查 environment.log、tests.log、scale.jsonl、cli.log、check.log 和 nvidia-smi 的实际进程。上述均不使用真实数据。支持的数学接口可查 [PyTorch 1.13 线性代数](https://github.com/pytorch/pytorch/blob/v1.13.0/torch/linalg/__init__.py)、[CUDA 内存](https://github.com/pytorch/pytorch/blob/v1.13.0/torch/cuda/memory.py)、[CUDA 事件](https://github.com/pytorch/pytorch/blob/v1.13.0/torch/cuda/streams.py)和 [NVIDIA Ada 兼容指南](https://docs.nvidia.com/cuda/ada-compatibility-guide/index.html#applications-built-using-cuda-toolkit-11-0-through-11-7)。
+
+### 3.2　后续获准后使用的真实输入与第一阶段验证
+
+先在第 3.1 节同一环境执行输入预检。独立进程核对已安装 OpenAI CLIP 的官方 ViT-B/16 文件摘要、原训练分区及概念元数据。只编码 long1993 的 T0 首批训练图和已释放文本。两次进程的 ID、视觉、文本指纹须一致。没有历史图回放、留出图编码、官方测试集读取、参数更新或实际评价。预检不向训练传入任何特征或编号。
+
+~~~bash
+CUDA_VISIBLE_DEVICES=0 bash tests/cer_proxy_gpu.sh inputs
+~~~
+
+使用 1993 类序前 50 类，每类按 1993 加原类号划分 400 图训练、100 图留出。long1994、long1995 只在这 50 类内重排。short1993 与 long1993 末五类配对。共享图片的三种顺序不构成独立数据集，先前开发协议曾使用该划分。不要使用旧 CPU 输出目录。
+
+~~~bash
+cer_gpu_job() {
+  local mode=$1 card=$2 plan=$3
+  tmux new-session -d -s "cer-$mode-$plan" -c "$PWD" env \
+    PATH="$PATH" CONDA_PREFIX="$CONDA_PREFIX" CUDA_VISIBLE_DEVICES="$card" \
+    PROXY_OUT="$PROXY_OUT" CIFAR_ROOT="$CIFAR_ROOT" CLIP_VIT_B16="$CLIP_VIT_B16" \
+    bash tests/cer_proxy_gpu.sh "$mode" "$plan"
+}
+cer_gpu_job fit 0 long1993
+cer_gpu_job fit 1 long1994
+cer_gpu_job fit 2 long1995
+tmux ls
+~~~
+
+在 logs 下检查各计划的 fit.log，exit=0 表示训练侧的最后一步 verify 成功。只有卡空闲时才补跑短轨迹。以下约定短轨迹放在 0 号卡。若实际选择不同，后续对该轨迹使用同一个数字。显存不足时暂停并调查，不能在已有轨迹中途切换分块或精度。
+
+~~~bash
+tail -n 3 "$PROXY_OUT"/logs/*-fit.log
+cer_gpu_job fit 0 short1993
+~~~
+
+fit 串联 prepare → trace → score → seal → verify。中断后使用同一个 PROXY_OUT 和原卡，重发对应的 fit 命令。已封存只校验，未封存从最近发布的阶段或评分单元续跑。audit 同理，按审核单元恢复。单计划锁拒绝并发写同一目录。日志、状态、模型和审核目录独立。不要清理、替换或伪造损坏单元。v2 绑定代码、依赖、分块、精度、架构、设备 UUID、启动掩码及 cuBLAS 设置。跨轨迹比较允许物理卡和名称不同。同一轨迹的重启与审核必须匹配准备时的环境。
+
+确认四条 fit 都已成功，人工检查各卡，随后开始独立审核。程序在打开真实审核输入前核验四条同协议封存，缺一不可。审核中的 truth 和 holdout 在独立进程运行。
+
+~~~bash
+(
+  set -e
+  CUDA_VISIBLE_DEVICES=0 bash tests/cer_proxy_gpu.sh verify long1993
+  CUDA_VISIBLE_DEVICES=1 bash tests/cer_proxy_gpu.sh verify long1994
+  CUDA_VISIBLE_DEVICES=2 bash tests/cer_proxy_gpu.sh verify long1995
+  CUDA_VISIBLE_DEVICES=0 bash tests/cer_proxy_gpu.sh verify short1993
+)
+~~~
+
+~~~bash
+cer_gpu_job audit 0 long1993
+cer_gpu_job audit 1 long1994
+cer_gpu_job audit 2 long1995
+~~~
+
+待 0 号卡再次空闲后运行短轨迹审核。四条审核均 exit=0 后才执行 report。
+
+~~~bash
+cer_gpu_job audit 0 short1993
+~~~
+
+~~~bash
+tail -n 3 "$PROXY_OUT"/logs/*-audit.log
+bash tests/cer_proxy_gpu.sh report
+~~~
+
+report 核验摘要对应的本次训练锁，写入 compare.json，精简结果位于 logs/report-report.log。报告区分估值和实际选择证据，不自动进入第二阶段。若 HTML5 终端重新登录，先重新激活环境、恢复第 3.1 节的相同变量并重新定义函数，tmux 中的独立作业继续运行。
 
 ### 3.3 目录与信息隔离
 
@@ -210,6 +279,12 @@ python -B audit_cer_proxy.py compare --summaries "${summaries[@]}" --output "$PR
 
 现有 140 项回归按原方式执行。新增测试分为 risk 数学与截断、expand 类别扩展、training 近端及训练、stream 数据与 P5、candidates 选词和重连、truth 独立 P6、isolation 封存与恢复、audit 配对和门槛。真实训练集加载、CLIP 一致性和真实语义效果须在另行获批后核实。
 
+### 5.1　显存估算与读取方法
+
+默认分块 8。25 类初始任务的 10,000×512 训练特征约 39.1 MiB，45 类时约 70.3 MiB。45 类的 18,000×450 立方文本响应约 61.8 MiB。50 类增量期 8 个候选的 8×2,000×500 响应约 61.0 MiB，8 份 U 合计约 15.6 MiB，另有文本、梯度、动量、检查点和临时量。P5 的 8 类三分量 512 维全协方差矩阵每份 48 MiB，保留 45 类约 270 MiB。P6 的 8×18,000×50 分数张量每份约 54.9 MiB。各阶段生命周期不同，以上是张量体积，不能相加当作实测峰值。CLIP、cuBLAS、cuSOLVER 工作区及缓存另计。未在 24 GiB 卡上实测前不保证峰值、速度或三卡利用率。
+
+读各阶段 resources.json 及入口日志。wall_s 在 CUDA 同步后结算，cpu_process_s 为进程 CPU 秒，cuda_stream_s 和 cuda_intervals_s 是 CUDA 事件区间，包含等待提交和主机间隙，不等于纯内核运行时间。嵌套时间不可相加。cuda_peak_allocated_bytes 与 cuda_peak_reserved_bytes 来自 PyTorch 分配器，不能覆盖驱动和第三方全部用量。transfer_bytes 与 transfer_ops 记录显式张量传输，不含标量同步、模型加载和驱动内部复制。CLIP 审核重编码发生在任务审核计时前，需看入口总日志。对照系统监控再决定实际并行数。
+
 ## 6　第一阶段针对性复核
 
 本节只订正评价口径与恢复逻辑，增加诊断。公式、提案、梯度和随机词顺序、学习率、拟合预算、保护条件、P1–P5、D、Q 与预登记门槛不变。所有反事实在原动作锁定后计算。禁止据此回填候选或选择训练参数。
@@ -238,12 +313,18 @@ python -B audit_cer_proxy.py compare --summaries "${summaries[@]}" --output "$PR
 ### 6.3　恢复和运行前检查
 
 1. 在目标环境运行第 3.1 节的测试及小型合成闭环。Windows 使用原生不覆盖改名发布锁，POSIX 输出卷须支持同卷硬链接。中断后先核查已发布单元，重跑原命令仅补齐未完成阶段。重复 `--stop-after t` 不得越过 t。已完成阶段若多于请求，不删除或回滚。
-2. 本机运行 Python 3.11，按 Python 3.10 语法复核。目标环境需实际核实 NumPy、SciPy、scikit-learn、threadpoolctl、torch、torchvision、OpenAI CLIP、本地 ViT-B/16 与设备。使用同一版本和相同编码条件。启动前核查训练目录、词表、权重哈希及输出容量。资源记录为进程 CPU 侧，不能推断 GPU 峰值。
-3. 续跑复核已发布阶段的可见词表、编码环境、训练 ID 和阶段清单；审核复核来源，P6 严格校验训练特征，留出恢复逐前缀匹配 ID、特征、标签。CLIP 文件指纹覆盖包顶层 Python 与压缩分词表，不能替代目标机数值复现。不同实现指纹不能混续，旧成果保留在旧目录。按第 3.2 节先完成四条封存，再开真实审核。跨轨迹顺序由操作流程保证。
+2. 本机运行 Python 3.11，按 Python 3.10 语法复核。目标环境需实际核实 NumPy、SciPy、scikit-learn、threadpoolctl、torch、torchvision、OpenAI CLIP、本地 ViT-B/16 与设备。使用同一版本和相同编码条件。启动前核查训练目录、词表、权重哈希及输出容量。按第 5.1 节同时保留 CUDA 事件、分配峰值、传输量与进程开销。
+3. 续跑复核已发布阶段的可见词表、编码环境、训练 ID 和阶段清单；审核复核来源，P6 严格校验训练特征，留出恢复逐前缀匹配 ID、特征、标签。CLIP 文件指纹覆盖包顶层 Python 与压缩分词表，不能替代目标机数值复现。不同实现指纹不能混续，旧成果保留在旧目录。按第 3.2 节先完成四条封存，再开真实审核。程序校验全部四条封存，操作时也须遵守此顺序。
 4. 沿用第 4 节估值标准。并列报告候选支持度、保护前后有效机会、选中动作相对 keep/reset/rewire 的双侧收益、实际正确与 NO 进出、5→20 配对变化。若出现估值更准但无改判、正确数受地板效应影响或延长后收益反转，只报告对应层级证据。禁止把代理通过写成正式 New 保护通过。
 
-### 6.4　原始合成证据复算摘要
+### 6.4　原始合成证据复算摘要（改造前 NumPy 版本）
 
 三个合成计划主分析为 24 池、48 槽、192 个换词。梯度与随机各 96 个，旧训练 CE 改善 34/50，新训练 CE 改善 2/0，通过训练保护 44/40。两侧同时改善为 0。随机在 48 槽的最佳旧收益都更高，梯度在 45 槽的最佳新收益更高。删除前后 48 槽前二顺序相同，37 槽有集合不变证书。
 
 P1、P2、P3、P4、D 所选动作相同，原始均为 21/24，保护后非空池均为 13/14。保护后 7 次 P4 换词留出旧 CE 均改善、新 CE 均恶化，两侧累计净正确均为零。原记录漏记 20 次 NO 内部换错类。对原始池 P4 的 57 个出生批选择，30 个局部旧 CE 与先前全局值不同，1 个出生错误净修复不同。上述为固定合成面板的描述统计，未发现可据此替换核心算法的证据。
+
+### 6.5　张量改造前后两处异动的解释
+
+对原 498 个合成模型状态复核，超过 10⁻⁸ 的轴差只出现在长轨迹 T5、短轨迹 T1 的独立 90 轮随机换词探针。两处均为第 5 轮拟合结束，最大分量差约 0.002928、0.001560，轴间夹角约 0.361°、0.197°。两版在第 1、5 轮末的该列 W 都为零。张量版最终轴已偏离原始文本，由精确对齐的零导数和零动量保护可推知曾受分类梯度推动。旧记录缺乏逐步历史，无法唯一定位首次数值分歧。近端阈值、Adam 逐项缩放、方向投影和立方对齐可使短暂激活后的路径分离。不能将全部差异简单归因于零梯度舍入。
+
+相同零连接时，目标列对最终分数没有直接贡献。其他列可能有间接变化。两例 P6 加权风险差均小于 2.5×10⁻¹⁰，排序、保护和预测类别不变。语义角度和对齐损失确有差异。继承只读 final，探针不回写。若后续机制允许再次读取该列，同一权重下单位输入单类分数差至多为 |wᵢⱼ|‖Δuⱼ‖₂，小间隔预测仍可能翻转。不能将末态零连接当作重置轴、放宽容差或跳过检查的理由。

@@ -111,6 +111,52 @@ class _CifarSource(_Source):
         return terms, self.encoder.text([word for _, _, word in terms])
 
 
+class _TensorCifarSource(_CifarSource):
+    """Use the original provider and checkpoint, retaining embeddings on the selected GPU."""
+    def _encode(self, values, image):
+        import torch
+        from utils.cer_proxy_device import tensor, region
+
+        encoder = self.encoder
+        with torch.no_grad(), region("clip_image" if image else "clip_text"):
+            inputs = tensor(values, encoder.device, values.dtype)
+            encode = encoder.model.encode_image if image else encoder.model.encode_text
+            # Match the frozen encoder's float() output boundary before FP64 normalization.
+            output = encode(inputs).float().double()
+            return output / output.norm(dim=1, keepdim=True)
+
+    @staticmethod
+    def _join(parts):
+        import torch
+        x = torch.cat(parts)
+        if x.ndim != 2 or x.shape[1] != 512 or not torch.isfinite(x).all():
+            raise ValueError("invalid CLIP embeddings")
+        return x
+
+    def _batch(self, t, holdout):
+        import torch
+        from utils.cer_proxy_device import tensor
+        ids, features, labels = [], [], []
+        for indices, images, raw in self.stream.batches(t, evaluation=holdout):
+            ids.append(indices)
+            features.append(self._encode(images, True))
+            labels.extend(self.index[int(c)] for c in raw)
+        y = np.asarray(labels, dtype=np.int64)
+        if not np.array_equal(y, np.repeat([self.index[c] for c in self.tasks[t]], 100 if holdout else 400)):
+            raise ValueError("CIFAR birth labels or counts do not match the schedule")
+        return np.concatenate(ids), self._join(features), tensor(y, self.encoder.device, torch.long)
+
+    def _terms(self, t):
+        from utils.cer_stream import PREFIX
+        terms = [(self.index[c], name, word) for c, name, word in self.stream.terms(t)]
+        blocks = []
+        for offset in range(0, len(terms), self.encoder.batch_size):
+            batch = terms[offset:offset+self.encoder.batch_size]
+            tokens = self.encoder.tokenize([PREFIX+word for _,_,word in batch])
+            blocks.append(self._encode(tokens, False))
+        return terms, self._join(blocks)
+
+
 class _SyntheticSource(_Source):
     """Three modes per class, shared nuisance directions, no persistent samples."""
     def __init__(self, plan):
@@ -153,13 +199,33 @@ class _SyntheticSource(_Source):
         return terms, unit_rows(np.vstack(vectors))
 
 
-def make_source(plan, *, data_root=None, concept_dir=None, checkpoint=None, device="cpu"):
+class _TensorSynthetic(_SyntheticSource):
+    def __init__(self, plan, device):
+        super().__init__(plan)
+        self.device = device
+
+    def _batch(self, t, holdout):
+        import torch
+        from utils.cer_proxy_device import tensor
+        ids, x, y = super()._batch(t, holdout)
+        return ids, tensor(x,self.device), tensor(y,self.device,torch.long)
+
+    def _terms(self, t):
+        from utils.cer_proxy_device import tensor
+        terms, axes = super()._terms(t)
+        return terms, tensor(axes,self.device)
+
+
+def make_source(plan, *, data_root=None, concept_dir=None, checkpoint=None, device="cpu", tensors=False):
     if plan in SYNTHETIC_PLANS:
         if any(p is not None for p in (data_root, concept_dir, checkpoint)):
             raise ValueError("synthetic plans must not reference real input paths")
-        return _SyntheticSource(plan)
+        return _TensorSynthetic(plan, device) if tensors else _SyntheticSource(plan)
     if plan not in REAL_PLANS:
         raise ValueError(f"unknown proxy plan: {plan}")
     if not all((data_root, concept_dir, checkpoint)):
         raise ValueError("local train data, concepts and frozen checkpoint required")
-    return _CifarSource(plan, data_root, concept_dir, checkpoint, device)
+    if tensors and str(device) != "cuda:0":
+        raise ValueError("real runs require cuda:0")
+    factory = _TensorCifarSource if tensors else _CifarSource
+    return factory(plan, data_root, concept_dir, checkpoint, device)

@@ -3,14 +3,15 @@ import argparse
 from pathlib import Path
 
 import numpy as np
+import torch
 from scipy.special import log_softmax
 from threadpoolctl import threadpool_limits
 
 from utils import cer_metrics as metrics
 from utils import cer_proxy_io as io
+from utils import cer_proxy_device as dev
 from utils.cer_proxy_effect import effect
 from utils.cer_four_io import digest, save
-from utils.cer_resources import PhaseResources
 from utils.cer_snapshot import read
 
 
@@ -140,7 +141,7 @@ def check_source(source, protocol):
         raise ValueError("source class order mismatch")
 
 
-def audit_batches(root, source, holdout):
+def audit_batches(root, source, holdout, device=None):
     parts = []
     used = set()
     train = set()
@@ -153,18 +154,20 @@ def audit_batches(root, source, holdout):
             train.update(ids)
     for t, task in enumerate(source.tasks):
         ids, x, y = source.audit(t, holdout)
+        if device and any(not torch.is_tensor(a) or str(a.device) != device for a in (x, y)):
+            raise ValueError("audit data are not on the locked device")
         meta = read(root / f"T{t}" / "trace.json")
         if source.provenance(t) != meta["inputs"]:
             raise ValueError("audit source differs from the locked training environment")
         k = len(meta["classes"])
-        if (not np.array_equal(np.unique(y), np.arange(k - len(task), k))
+        if (not np.array_equal(np.unique(dev.host(y)), np.arange(k - len(task), k))
                 or len(np.unique(ids)) != len(ids) or used.intersection(ids)):
             raise ValueError("unpaired or repeated audit rows")
         if holdout:
             # The original IDs are checked in the audit process, never published to the learner.
             if train.intersection(ids):
                 raise ValueError("train/holdout overlap")
-        elif io.fingerprint(ids, x, y) != meta["birth_hash"]:
+        elif dev.fingerprint(ids, x, y) != meta["birth_hash"]:
             raise ValueError("P6 inputs differ from the training cohort")
         used.update(ids)
         parts.append((ids, x, y))
@@ -173,7 +176,9 @@ def audit_batches(root, source, holdout):
 
 def guard_output(root, report):
     a, b = root.resolve(), report.resolve()
-    if a == b or b in a.parents or a in b.parents:
+    from utils.cer_proxy_stream import REAL_PLANS
+    roots = [a.parent/name for name in REAL_PLANS] if a.name in REAL_PLANS else [a]
+    if any(path == b or b in path.parents or path in b.parents for path in roots):
         raise ValueError("audit output and learner directory must be separate")
     report.mkdir(exist_ok=True)
 
@@ -201,11 +206,16 @@ def audit(root, report, kind, source):
     if kind not in ("truth", "holdout"):
         raise ValueError("invalid audit role")
     p = io.verify_lock(root)
+    io.audit_barrier(root, p)
     check_source(source, p)
     guard_output(root, report)
     seal = digest(root / "locked.json")
-    batches = audit_batches(root, source, kind == "holdout")
-    birth = np.empty(0, bool)
+    runtime = p.get("runtime")
+    device = runtime["device"] if runtime else None
+    if runtime:
+        from utils import cer_proxy_torch_eval as ev, cer_proxy_torch_truth as truth
+    batches = audit_batches(root, source, kind == "holdout", device)
+    birth = torch.empty(0, dtype=torch.bool, device=device) if runtime else np.empty(0, bool)
     for t in range(len(batches)):
         if not t and kind == "truth":
             continue
@@ -213,14 +223,25 @@ def audit(root, report, kind, source):
         if folder.exists():
             io.verify_unit(folder, seal, folder.name)
             if kind == "holdout":
-                prefix = tuple(np.concatenate(col) for col in zip(*batches[:t+1]))
-                if io.fingerprint(*prefix) != read(folder / "result.json")["input_hash"]:
+                prefix = (ev.join(batches[:t+1]) if runtime else
+                          tuple(np.concatenate(col) for col in zip(*batches[:t+1])))
+                if dev.fingerprint(*prefix) != read(folder / "result.json")["input_hash"]:
                     raise ValueError("cannot restore a different holdout prefix")
                 birth = np.load(folder / "birth.npy", allow_pickle=False)
+                if runtime:
+                    birth = dev.tensor(birth, device, torch.bool)
             continue
         with io.publish(folder) as out:
-            with PhaseResources("cpu") as timer:
-                if kind == "truth":
+            with dev.Meter(device or "cpu") as timer:
+                if runtime and kind == "truth":
+                    with dev.region("truth"):
+                        result = truth.truth_stage(root, t, batches[:t], device, runtime["chunk"])
+                    with dev.region("train_effects"):
+                        ev.training_effects(root / f"T{t}", batches[:t+1], result)
+                elif runtime:
+                    with dev.region("holdout"):
+                        result, birth = ev.holdout_stage(root / f"T{t}", out, batches[:t+1], birth)
+                elif kind == "truth":
                     result = truth_stage(root, t, batches[:t])
                     training_effects(root / f"T{t}", batches[:t+1], result)
                 else:
@@ -235,6 +256,7 @@ def summarize(root, report):
     from utils.cer_proxy_analysis import stage_summary, trajectory
 
     p = io.verify_lock(root)
+    io.audit_barrier(root, p)
     guard_output(root, report)
     seal = digest(root / "locked.json")
     results, stages = [], []
@@ -250,7 +272,9 @@ def summarize(root, report):
             decisions = read(root / f"scores-T{t}" / "decisions.json")
             stages.append(stage_summary(trace, read(truth / "result.json"), held["probes"], decisions))
     summary = trajectory(p, results, stages)
-    summary["protocol"] = {k: v for k, v in p.items() if k not in ("plan", "tasks")}
+    summary["protocol"] = dev.common_protocol(p)
+    if "runtime" in p:
+        summary.update(runtime=p["runtime"], run_name=p["run_name"], seal=seal)
     with io.publish(report / "summary") as out:
         save(out / "summary.json", summary)
         io.commit_unit(out, seal, "summary")
@@ -263,6 +287,7 @@ def main():
     for cmd in ("verify", "truth", "holdout", "summarize"):
         p = sub.add_parser(cmd)
         p.add_argument("--root", type=Path, required=True)
+        p.add_argument("--device", choices=("cuda:0", "cpu"))
         if cmd != "verify":
             p.add_argument("--report", type=Path, required=True)
         if cmd in ("truth", "holdout"):
@@ -271,7 +296,12 @@ def main():
     group.add_argument("--summaries", type=Path, nargs=4, required=True)
     group.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    with threadpool_limits(limits=1), PhaseResources("cpu") as timer:
+    device = "cpu"
+    if args.command != "compare":
+        protocol = io.execution(args.root, args.device)
+        device = protocol["runtime"]["device"]
+        print("run", protocol["run_name"], "device", device, "root", args.root, flush=True)
+    with threadpool_limits(limits=1), dev.Meter(device) as timer:
         if args.command == "compare":
             from utils.cer_proxy_analysis import compare
             summaries = []
@@ -280,7 +310,10 @@ def main():
                     parser.error("expected a locked summary.json")
                 parent = read(path.parent / "manifest.json")["parent"]
                 io.verify_unit(path.parent, parent, "summary")
-                summaries.append(read(path))
+                item = read(path)
+                if item["seal"] != parent or item["runtime"]["device"] != "cuda:0":
+                    raise ValueError("comparison requires sealed CUDA reports")
+                summaries.append(item)
             save(args.output, compare(summaries))
         elif args.command == "summarize":
             summary = summarize(args.root, args.report)
@@ -288,6 +321,7 @@ def main():
         else:
             protocol = io.verify_lock(args.root)
             if args.command != "verify":
+                io.audit_barrier(args.root, protocol)
                 audit(args.root, args.report, args.command, io.open_source(args, protocol))
     print(args.command, timer.report())
 

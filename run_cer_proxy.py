@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 
 import numpy as np
+import torch
 from scipy.special import log_softmax
 from threadpoolctl import threadpool_limits
 
@@ -17,39 +18,58 @@ from utils import cer_proxy_io as io
 from utils.cer_proxy_panel import panel
 from utils.cer_proxy_risk import risk_and_grad
 from utils.cer_proxy_stream import split_t0
-from utils.cer_resources import PhaseResources
+from utils import cer_proxy_device as dev
 from utils.cer_snapshot import read
 
 
 SEED = 1993
 
 
-def prepare(root, plan, checkpoint=None):
+def prepare(root, plan, checkpoint=None, *, device=None, chunk=8, run_name=None):
     if plan.startswith("synthetic") != (checkpoint is None):
         raise ValueError("only the T0 training-split study requires a local CLIP checkpoint")
+    if device is None and not plan.startswith("synthetic"):
+        raise ValueError("NumPy is only available as a synthetic test oracle")
     protocol = dict(version=1, plan=plan, tasks=split_t0(plan), seed=SEED,
                     checkpoint=None if checkpoint is None else digest(checkpoint),
                     implementation=io.implementation(), times=candidates.TIMES,
                     epochs=[30, 60], trial=[5, 20], slots=2, probes_per_slot=4)
+    if device is not None:
+        from models import cer_proxy_torch_train
+        if not plan.startswith("synthetic") and root.name != plan:
+            raise ValueError("use SERIES/PLAN as the real trajectory root")
+        protocol.update(version=2, runtime=dev.runtime(plan, device, chunk),
+                        run_name=run_name if run_name is not None else root.name)
+        scale = cer_proxy_torch_train.l1_scale_audit(device)
+    else:
+        scale = l1_scale_audit()
     with io.publish(root) as out:
-        save(out / "l1-scale.json", l1_scale_audit())
+        save(out / "l1-scale.json", scale)
         save(out / "protocol.json", dict(protocol, l1_hash=digest(out / "l1-scale.json")))
 
 
-def inherit(stages, d):
+def inherit(stages, d, device=None):
     pool = ConceptPool()
     if not stages:
-        return pool, [], None, np.empty((0, d))
+        empty = (np.empty((0, d)) if device is None else
+                 torch.empty((0,d), dtype=torch.float64, device=device))
+        return pool, [], None, empty
     last = stages[-1]
     book = read(last / "book.json")
     pool.records = book["records"]
     pool.ids = {r["text"].casefold(): r["id"] for r in pool.records}
     pool.axes = np.load(last / "text.npy", allow_pickle=False)
-    old = io.load_model(last, "final")
     # No previous per-image data, soft groups, risk bounds or optimizer states.
-    views = [io.load_view(folder, "P1") for folder in stages]
-    means = np.vstack([v["means"] for v in views])
-    if (not np.array_equal(np.concatenate([v["labels"] for v in views]), np.arange(len(means)))
+    if device is None:
+        old = io.load_model(last, "final")
+        views = [io.load_view(folder, "P1") for folder in stages]
+        means = np.vstack([v["means"] for v in views])
+    else:
+        pool.axes = dev.tensor(pool.axes, device)
+        old = dev.load_model(last, "final", device)
+        views = [dev.load_view(folder, "P1", device) for folder in stages]
+        means = torch.cat([v["means"] for v in views])
+    if (not np.array_equal(np.concatenate([dev.host(v["labels"]) for v in views]), np.arange(len(means)))
             or len(means) != len(old["W"]) or len(old["U"]) != 10 * len(means)
             or pool.axes.shape != (len(pool.ids), d) or len(pool.records) != len(pool.ids)):
         raise ValueError("invalid inherited state")
@@ -58,9 +78,13 @@ def inherit(stages, d):
 
 def fit_common(U, W, T, x, y, means, classes, seed, stretch):
     n = len(means)
+    fit_impl, backend = fit_block, candidates
+    if torch.is_tensor(x):
+        from models.cer_proxy_torch_train import fit_block as fit_impl
+        from utils import cer_proxy_torch_candidates as backend
     def fit(u, w, epochs, fixed):
         points = range(0, epochs+1, 10) if fixed else (0, 5, 15, 25)
-        return fit_block(u, w, T, 10*n, x, y, means, epochs, seed+int(fixed),
+        return fit_impl(u, w, T, 10*n, x, y, means, epochs, seed+int(fixed),
                          fixed=fixed, checkpoints=points)
 
     search = fit(U, W, 30, False)
@@ -71,9 +95,10 @@ def fit_common(U, W, T, x, y, means, classes, seed, stretch):
     for mode, path in (("search", search), ("fixed", fixed), ("stretch", long)):
         rows, previous = [], None
         for epoch, (axes, head, metrics) in sorted(path.items()):
-            pred = winner((x @ axes.T) @ head.T, classes)
-            guard = candidates.current_guard(axes, head, x, y, classes, n)
-            flips = int(np.sum(pred != previous)) if previous is not None else None
+            pred = (backend.predict(axes, head, x, classes) if torch.is_tensor(x)
+                    else winner((x @ axes.T) @ head.T, classes))
+            guard = backend.current_guard(axes, head, x, y, classes, n)
+            flips = int((pred != previous).sum()) if previous is not None else None
             rows.append(dict(metrics, correct=guard["correct"], no=guard["no"],
                              within_correct=guard["within"], guard=guard, flips=flips, at=epoch))
             previous = pred
@@ -96,80 +121,102 @@ def fit_common(U, W, T, x, y, means, classes, seed, stretch):
 
 
 def save_model(folder, key, U, W, active):
-    np.savez(folder / "models" / (key + ".npz"), U=U, W=W, active=active)
+    np.savez(folder / "models" / (key + ".npz"), U=dev.host(U), W=dev.host(W), active=active)
 
 
-def lock_pairs(out, states, pool, active, allowed, x, y, means, classes, t, last):
+def lock_pairs(out, states, pool, active, allowed, x, y, means, classes, t, last, chunk=None):
     n = len(means)
-    anchor = candidates.current_guard(*states[5][:2], x, y, classes, n)
+    backend, diagnose = candidates, panel
+    if chunk is not None:
+        from utils import cer_proxy_torch_candidates as backend
+        diagnose = backend.panel
+    anchor = backend.current_guard(*states[5][:2], x, y, classes, n)
     probes, panels = [], {}
     for epoch, (u, w, _) in states.items():
         # Fix the random panel, deletion positions and sample order across time.
         # Gradient proposals can change as the classifier evolves.
         seed = SEED + 1000*t
         save_model(out, f"base{epoch}", u, w, active)
-        specs = candidates.propose_common(u, w, active, pool, allowed, n*10, x, y, n, seed)
+        specs = backend.propose_common(u, w, active, pool, allowed, n*10, x, y, n, seed)
         for spec in specs:
             if spec["kind"] == "swap":
                 records = pool.records[spec["word"]]["sources"]
                 spec["sources"] = sorted({int(item["class"]) for item in records})
-        panels[str(epoch)] = panel(u, w, active, pool, allowed, x, y, n, t, specs)
+        panels[str(epoch)] = diagnose(u, w, active, pool, allowed, x, y, n, t, specs)
         guards = {}
-        for spec in specs:
-            extend = epoch == 15 and (t == 1 or last) and spec["position"] in (0, None)
-            branch = candidates.refit_equal(u, w, active, pool.axes, spec, n*10, x, y, means,
-                                            seed+100, extend)
-            for budget, U, W, ids, metrics in branch:
-                key = f'e{epoch}-h{budget}-{spec["key"]}'
-                save_model(out, key, U, W, ids)
-                guard = candidates.current_guard(U, W, x, y, classes, n)
-                metrics.update(correct=guard["correct"], no=guard["no"], within_correct=guard["within"])
-                if spec["kind"] == "keep":
-                    guards[budget] = guard
-                feasible = candidates.passes(guard, anchor) and candidates.passes(guard, guards[budget])
-                probes.append(dict(point=key, epoch=epoch, budget=budget, spec=spec,
-                                   guard=guard, feasible=feasible, fit=metrics, seed=seed+100))
+        extend = epoch == 15 and (t == 1 or last)
+        if chunk is None:
+            branches = ((s,*item) for s in specs for item in candidates.refit_equal(
+                u,w,active,pool.axes,s,n*10,x,y,means,seed+100,extend and s["position"] in (0,None)))
+        else:
+            branches = backend.refit_many(u,w,active,pool.axes,specs,n*10,x,y,means,seed+100,extend,chunk)
+        for spec, budget, U, W, ids, metrics in branches:
+            key = f'e{epoch}-h{budget}-{spec["key"]}'
+            save_model(out, key, U, W, ids)
+            guard = backend.current_guard(U, W, x, y, classes, n)
+            metrics.update(correct=guard["correct"], no=guard["no"], within_correct=guard["within"])
+            if spec["kind"] == "keep":
+                guards[budget] = guard
+            feasible = candidates.passes(guard, anchor) and candidates.passes(guard, guards[budget])
+            probes.append(dict(point=key, epoch=epoch, budget=budget, spec=spec,
+                               guard=guard, feasible=feasible, fit=metrics, seed=seed+100))
     return probes, panels
 
 
-def trace_stage(out, t, stages, source, plan):
+def trace_stage(out, t, stages, source, plan, execution=None):
     ids, x, y, terms, text = source.arrive(t)
+    device, chunk, backend = None, None, candidates
+    if execution is not None:
+        from utils import cer_proxy_torch_candidates as backend
+        device, chunk = execution["device"], execution["chunk"]
+        if any(not torch.is_tensor(a) or str(a.device) != device for a in (x,y,text)):
+            raise ValueError("provider did not supply tensors on the locked device")
     classes = list(sum(source.tasks[:t+1], ()))
-    pool, names, previous, means = inherit(stages, x.shape[1])
+    pool, names, previous, means = inherit(stages, x.shape[1], device)
     n = len(means)
     end = len(classes)
-    if (not np.array_equal(np.unique(y), np.arange(n, end)) or len(set(ids)) != len(y)
+    if (not np.array_equal(np.unique(dev.host(y)), np.arange(n, end)) or len(set(ids)) != len(y)
             or set(row[0] for row in terms) != set(range(n, end))):
         raise ValueError("missing or future class")
     names.extend(sorted({name for _, name, _ in terms}))
-    candidates.add_words(pool, t, terms, text)
-    allowed = candidates.eligible(pool, names)
-    U, W, active = candidates.extend(pool, allowed, x, y, means, previous)
+    backend.add_words(pool, t, terms, text)
+    allowed = backend.eligible(pool, names)
+    U, W, active = backend.extend(pool, allowed, x, y, means, previous)
     save(out / "book.json", dict(records=pool.records, names=names))
-    np.save(out / "text.npy", pool.axes, allow_pickle=False)
+    np.save(out / "text.npy", dev.host(pool.axes), allow_pickle=False)
     (out / "models").mkdir()
     last = t == len(source.tasks)-1
     stretch = plan in ("synthetic", "synthetic-long", "long1993") and (t == 0 or last)
-    snapshots, training, extended = fit_common(U, W, pool.axes[active], x, y, means,
-                                              classes, SEED + 100*t, stretch)
+    with dev.region("common_fit"):
+        idx = active if device is None else dev.tensor(active, device, torch.long)
+        snapshots, training, extended = fit_common(U, W, pool.axes[idx], x, y, means,
+                                                  classes, SEED + 100*t, stretch)
     u, w, _ = snapshots[90]
     save_model(out, "final", u, w, active)
     if extended is not None:
         save_model(out, "extended", *extended[:2], active)
-    probes, panels = (lock_pairs(out, snapshots, pool, active, allowed, x, y, means, classes, t, last)
-                      if n else ([], {}))
-    save(out / "trace.json", dict(stage=t, classes=classes, birth_hash=io.fingerprint(ids, x, y),
+    with dev.region("proposals_and_refits"):
+        probes, panels = (lock_pairs(out,snapshots,pool,active,allowed,x,y,means,classes,t,last,chunk)
+                          if n else ([], {}))
+    save(out / "trace.json", dict(stage=t, classes=classes, birth_hash=dev.fingerprint(ids, x, y),
                                   id_hash=io.fingerprint(ids),
                                   n=len(y), training=training, probes=probes, panels=panels,
                                   inputs=source.provenance(t),
                                   eligible=len(allowed), selected=len(active),
-                                  rank={str(e): candidates.rank_audit(s[0]) for e, s in snapshots.items()}))
+                                  rank={str(e): backend.rank_audit(s[0]) for e, s in snapshots.items()}))
     # The sole write of richer birth statistics follows the last training decision.
     (out / "views").mkdir()
-    views = archive_birth(x, y, io.affine(dict(U=u, W=w)))
-    views["P5"] = gmpa.fit_birth(x, y, t, SEED)
+    if device is None:
+        views = archive_birth(x, y, io.affine(dict(U=u, W=w)))
+        views["P5"] = gmpa.fit_birth(x, y, t, SEED)
+    else:
+        from utils import cer_proxy_torch_risk, cer_proxy_torch_gmpa
+        with dev.region("birth_statistics"):
+            views = cer_proxy_torch_risk.archive_birth(x, y, dev.affine(dict(U=u,W=w)))
+        with dev.region("gmpa_fit"):
+            views["P5"] = cer_proxy_torch_gmpa.fit_birth(x, y, t, SEED, chunk=chunk)
     for name, view in views.items():
-        np.savez(out / "views" / (name + ".npz"), **view)
+        np.savez(out / "views" / (name + ".npz"), **{k:dev.host(v) for k,v in view.items()})
 
 
 def trace(root, source, stop_after=None):
@@ -188,8 +235,9 @@ def trace(root, source, stop_after=None):
     for t in range(len(stages), end):
         folder = root / f"T{t}"
         with io.publish(folder) as out:
-            with PhaseResources("cpu") as timer:
-                trace_stage(out, t, stages, source, protocol["plan"])
+            runtime = protocol.get("runtime")
+            with dev.Meter(runtime["device"] if runtime else "cpu") as timer:
+                trace_stage(out, t, stages, source, protocol["plan"], runtime)
             save(out / "resources.json", timer.report())
             io.commit_unit(out, parent, folder.name)
         stages.append(folder)
@@ -259,10 +307,20 @@ def score(root):
             probes = read(stages[t] / "trace.json")["probes"]
             counts = [len(row) for row in protocol["tasks"][:t]]
             decisions = {}
-            for name in io.ARMS:
-                estimates = score_arm(stages[:t+1], name)
-                decisions[name] = precommit(probes, counts, estimates)
-                save(out / (name + ".json"), estimates)
+            runtime = protocol.get("runtime")
+            with dev.Meter(runtime["device"] if runtime else "cpu") as timer:
+                if runtime:
+                    from utils import cer_proxy_torch_risk as risk
+                    heads = risk.load_heads(stages[t], runtime["device"])
+                for name in io.ARMS:
+                    with dev.region("risk_"+name):
+                        estimates = (risk.score_arm(stages[:t+1], name, runtime["device"],
+                                                   runtime["chunk"], heads=heads)
+                                     if runtime else score_arm(stages[:t+1], name))
+                    decisions[name] = precommit(probes, counts, estimates)
+                    save(out / (name + ".json"), estimates)
+            if runtime:
+                save(out / "resources.json", timer.report())
             save(out / "decisions.json", decisions)
             io.commit_unit(out, link, folder.name)
 
@@ -279,17 +337,28 @@ def main():
     for cmd in ("prepare", "trace", "score", "seal"):
         p = sub.add_parser(cmd)
         p.add_argument("--root", type=Path, required=True)
+        p.add_argument("--device", choices=("cuda:0", "cpu"))
         if cmd == "prepare":
             p.add_argument("--plan", required=True, choices=io.PLANS)
             p.add_argument("--checkpoint", type=Path)
+            p.add_argument("--chunk", type=int, default=8)
+            p.add_argument("--run-name")
         if cmd == "trace":
             io.source_args(p)
             p.add_argument("--stop-after", type=int)
     args = parser.parse_args()
     root = args.root
-    with threadpool_limits(limits=1), PhaseResources("cpu") as timer:
+    if args.command == "prepare":
+        device = args.device or "cuda:0"
+        dev.runtime(args.plan, device, args.chunk)
+        run_name = args.run_name if args.run_name is not None else root.name
+    else:
+        p = io.execution(root, args.device)
+        device, run_name = p["runtime"]["device"], p["run_name"]
+    print("run", run_name, "device", device, "root", root, flush=True)
+    with threadpool_limits(limits=1), dev.Meter(device) as timer:
         if args.command == "prepare":
-            prepare(root, args.plan, args.checkpoint)
+            prepare(root, args.plan, args.checkpoint, device=device, chunk=args.chunk, run_name=run_name)
         elif args.command == "trace":
             trace(root, io.open_source(args, io.protocol_at(root)), args.stop_after)
         elif args.command == "score":

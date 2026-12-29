@@ -35,6 +35,7 @@ def implementation():
                                 "models/cer_e0.py", "utils/cer_stream.py", "utils/cer_metrics.py",
                                 "utils/cer_statistics.py", "utils/cer_four_io.py", "utils/cer_snapshot.py")]
     files += sorted((base / "utils").glob("cer_proxy_*.py"))
+    files += [base/"models"/"cer_proxy_torch_train.py", base/"utils"/"cer_resources.py"]
     return dict(python=platform.python_version(), numpy=np.__version__, scipy=scipy.__version__,
                 sklearn=sklearn.__version__,
                 files={f.name: digest(f) for f in files})
@@ -134,15 +135,25 @@ def states(root, protocol, complete=True):
     return stages, link
 
 
-def protocol_at(root):
+def protocol_at(root, *, bind=True):
     from utils.cer_proxy_stream import split_t0
     p = read(root / "protocol.json")
     if (p["implementation"] != implementation() or p["plan"] not in PLANS
-            or p["tasks"] != [list(x) for x in split_t0(p["plan"])] or p["version"] != 1
+            or p["tasks"] != [list(x) for x in split_t0(p["plan"])] or p["version"] not in (1, 2)
             or p["seed"] != 1993 or p["times"] != [5,15,25,90] or p["epochs"] != [30,60]
             or p["trial"] != [5,20] or p["slots"] != 2 or p["probes_per_slot"] != 4
             or p["l1_hash"] != digest(root / "l1-scale.json")):
         raise ValueError("code, dependencies or plan differ from prepared protocol")
+    if p["version"] == 1:
+        if not p["plan"].startswith("synthetic") or "runtime" in p:
+            raise ValueError("NumPy reference is restricted to synthetic tests")
+    else:
+        from utils.cer_proxy_device import runtime
+        spec = p["runtime"]
+        if not p["plan"].startswith("synthetic") and spec["device"] != "cuda:0":
+            raise ValueError("CUDA required for real studies")
+        if bind and spec != runtime(p["plan"], spec["device"], spec["chunk"]):
+            raise ValueError("device, precision or implementation differs from preparation")
     return p
 
 
@@ -152,8 +163,10 @@ def lock_record(root, protocol):
     for folder in stages[1:]:
         score = root / ("scores-" + folder.name)
         scores[folder.name] = verify_unit(score, link, score.name)
-        if {f.name for f in score.iterdir()} != {"manifest.json", "decisions.json",
-                                                *(a + ".json" for a in ARMS)}:
+        expected = {"manifest.json", "decisions.json", *(a + ".json" for a in ARMS)}
+        if protocol["version"] == 2:
+            expected.add("resources.json")
+        if {f.name for f in score.iterdir()} != expected:
             raise ValueError("incomplete or extra proxy scores")
     return dict(protocol=digest(root / "protocol.json"), trace=link, scores=scores)
 
@@ -170,8 +183,8 @@ def publish_lock(root, record):
             os.link(path, target)  # POSIX rename would replace it.
 
 
-def verify_lock(root):
-    protocol = protocol_at(root)
+def verify_lock(root, *, bind=True):
+    protocol = protocol_at(root, bind=bind)
     if not (root / "locked.json").is_file() or read(root / "locked.json") != lock_record(root, protocol):
         raise ValueError("incomplete or changed study lock")
     return protocol
@@ -180,7 +193,30 @@ def verify_lock(root):
 def source_args(parser):
     for name in ("data-root", "concept-dir", "checkpoint"):
         parser.add_argument("--" + name, type=Path)
-    parser.add_argument("--device", default="cpu")
+
+
+def execution(root, requested):
+    p = protocol_at(root)
+    if p["version"] != 2:
+        raise ValueError("reference fixtures cannot be resumed by the tensor CLI")
+    device = p["runtime"]["device"]
+    if requested is not None and requested != device:
+        raise ValueError("CLI device differs from prepared device")
+    return p
+
+
+def audit_barrier(root, protocol):
+    """Verify all real siblings without rebinding them to this worker's GPU."""
+    if protocol["plan"].startswith("synthetic"):
+        return
+    from utils.cer_proxy_device import common_protocol
+    from utils.cer_proxy_stream import REAL_PLANS
+    if root.name != protocol["plan"]:
+        raise ValueError("use one series directory with a subdirectory per real plan")
+    for name in REAL_PLANS:
+        sibling = verify_lock(root.parent/name, bind=False)
+        if sibling["plan"] != name or common_protocol(sibling) != common_protocol(protocol):
+            raise ValueError("all four matching real trajectories must be sealed before audit")
 
 
 def open_source(args, protocol):
@@ -189,4 +225,4 @@ def open_source(args, protocol):
     if protocol["checkpoint"] != (digest(args.checkpoint) if args.checkpoint else None):
         raise ValueError("checkpoint differs from prepared protocol")
     return make_source(protocol["plan"], data_root=args.data_root, concept_dir=args.concept_dir,
-                       checkpoint=args.checkpoint, device=args.device)
+                       checkpoint=args.checkpoint, device=protocol["runtime"]["device"], tensors=True)
