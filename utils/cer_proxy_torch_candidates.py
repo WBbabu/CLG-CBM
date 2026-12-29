@@ -256,6 +256,16 @@ def trial_start(U, W, active, text, spec):
     return u, w, ids, {}
 
 
+def _response_std(response):
+    """Column population standard deviations on the original FP64 device."""
+    # CUDA std in torch 1.13 merges Welford states with a float32 ratio.
+    # Translate first so constant columns center exactly, even near a large offset.
+    n = response.shape[0]
+    shifted = response - response[:1]
+    centered = shifted - shifted.sum(dim=0) / n
+    return (centered.square().sum(dim=0) / n).sqrt()
+
+
 def _columns(axes, head, first, target, trials, x, n_old):
     """One transfer per pack for all reset and swap column diagnostics."""
     selected = [(i, s["slot"]) for i, s in enumerate(trials) if s["kind"] in ("reset", "swap")]
@@ -269,7 +279,7 @@ def _columns(axes, head, first, target, trials, x, n_old):
         (w1 != 0).sum(1).double(), torch.linalg.vector_norm(w1, dim=1),
         (current * target[rows, slots]).sum(1), (weights[:, :n_old] != 0).sum(1).double(),
         (weights[:, n_old:] != 0).sum(1).double(), torch.linalg.vector_norm(weights, dim=1),
-        (x @ current.T).std(dim=0, unbiased=False)), 1))
+        _response_std(x @ current.T)), 1))
     return {i: dict(first_active=int(v[0]), first_norm=float(v[1]), axis_cos=float(v[2]),
                     old_active=int(v[3]), new_active=int(v[4]), norm=float(v[5]),
                     response_std=float(v[6])) for (i, _), v in zip(selected, values)}

@@ -22,6 +22,8 @@ REQUIRED_CUDA = {
         "t0_no_history_full_class_threshold_and_invalid_inputs",
         "proposals_panel_inheritance_and_tie_guard",
         "rank_deficient_rewire_and_rank_quantiles",
+        "response_std_across_widths_and_offsets",
+        "refit_parameters_and_responses_across_chunks",
         "paired_refits_independent_of_chunk_and_other_candidates",
     )
 } | {

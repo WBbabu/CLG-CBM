@@ -1,5 +1,6 @@
 """Stage-I FP64 training parity. Run the same checks on CUDA if available."""
 import json
+import statistics
 import unittest
 from unittest.mock import patch
 
@@ -194,6 +195,83 @@ class Fits(unittest.TestCase):
             self.compare(cand.rewire(axes, head, j), baseline.rewire(u, w, j))
         for a in (u, u.T, u[:-2]):
             self.compare(cand.rank_audit(self.arrays(a)[0]), baseline.rank_audit(a))
+
+    def test_response_std_across_widths_and_offsets(self):
+        rng = np.random.default_rng(777)
+        for data in (rng.normal(size=67), np.full(67, .1),
+                     .5 + np.spacing(.5) * (np.arange(67) % 7), np.array([.3])):
+            # Scalar reference on the same binary inputs, independent of torch reductions.
+            expected = statistics.pstdev(data.tolist())
+            for width in (1, 2, 3, 4, 8):
+                with self.subTest(width=width, std=expected):
+                    matrix = rng.normal(size=(len(data), width))
+                    matrix[:, -1] = data
+                    response, = self.arrays(matrix)
+                    std = cand._response_std(response)
+                    self.assertEqual(std.device, response.device)
+                    self.assertEqual(std.dtype, torch.float64)
+                    self.assertEqual(std.shape, (width,))
+                    np.testing.assert_allclose(std[-1].item(), expected, rtol=5.e-14, atol=0.)
+
+    def test_refit_parameters_and_responses_across_chunks(self):
+        c, pool, (u, w, x, y, old) = self.fixture()
+        specs = c.specs()
+        diagnose = cand._columns
+
+        def run(actions, chunk):
+            responses = {}
+
+            def capture(axes, head, first, target, trials, samples, n_old):
+                # Observe the actual packed GEMM output before either reduction.
+                with patch.object(cand, "_response_std", wraps=cand._response_std) as measure:
+                    columns = diagnose(axes, head, first, target, trials, samples, n_old)
+                if columns:
+                    measure.assert_called_once()
+                    raw = measure.call_args.args[0]
+                    self.assertEqual(raw.shape, (len(x), len(columns)))
+                    for i, vector in zip(columns, raw.T):
+                        responses.setdefault(trials[i]["key"], []).append(vector)
+                return columns
+
+            with patch.object(cand, "_columns", capture):
+                path = list(cand.refit_many(u, w, c.ids, pool.axes, actions, 20,
+                                            x, y, old, 777, True, chunk))
+            result = {}
+            for spec, epoch, axes, head, ids, report in path:
+                key = spec["key"], epoch
+                self.assertNotIn(key, result)
+                vector = None
+                if spec["kind"] in ("reset", "swap"):
+                    vector = responses[key[0]].pop(0)
+                    ref = statistics.pstdev(vector.tolist())
+                    np.testing.assert_allclose(report["column"]["response_std"], ref,
+                                               rtol=5.e-14, atol=0., err_msg=str(key))
+                result[key] = axes, head, vector, ids, report
+            self.assertEqual(len(result), 20)
+            self.assertTrue(all(not pending for pending in responses.values()))
+            return result
+
+        single = run(specs, 1)
+        for chunk, reverse in ((4, False), (8, False), (4, True)):
+            with self.subTest(chunk=chunk, reverse=reverse):
+                actions = specs[::-1] if reverse else specs
+                packed = run(actions, chunk)
+                self.assertEqual(single.keys(), packed.keys())
+                differences = []
+                for key, record in packed.items():
+                    with self.subTest(candidate=key):
+                        self.compare(record, single[key])
+                        axes, head, vector, _, report = record
+                        ref_u, ref_w, ref_vector, _, ref_report = single[key]
+                        if vector is not None:
+                            delta = report["column"]["response_std"] - ref_report["column"]["response_std"]
+                            differences.append(((axes-ref_u).abs().max().item(),
+                                                (head-ref_w).abs().max().item(),
+                                                (vector-ref_vector).abs().max().item(), abs(delta)))
+                self.assertEqual(len(differences), 15)
+                maxima = np.max(differences, axis=0).tolist()
+                print(f"{self.device} chunk={chunk} reverse={reverse} vs single "
+                      f"max |dU,dW,dResponse,dStd| = {maxima}")
 
     def test_paired_refits_independent_of_chunk_and_other_candidates(self):
         c, pool, (u, w, x, y, old) = self.fixture()
